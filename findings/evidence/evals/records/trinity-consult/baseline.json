@@ -1,0 +1,80 @@
+{
+  "record_version": 1,
+  "case_id": "trinity-consult",
+  "label": "baseline",
+  "mode": "off",
+  "revisions": {
+    "model": "synthetic",
+    "skills": {
+      "synthetic": "synthetic"
+    },
+    "image": "synthetic",
+    "corpus": "synthetic"
+  },
+  "sensor_calls": [
+    {
+      "agent": "analyst",
+      "tool": "panther_get_alert",
+      "uri": "panther:alert/00000000-0000-4000-8000-000000000003",
+      "axis": "identity.activity"
+    },
+    {
+      "agent": "trinity",
+      "tool": "panther_get_alert",
+      "uri": "panther:alert/00000000-0000-4000-8000-000000000003",
+      "axis": "identity.activity"
+    },
+    {
+      "agent": "trinity",
+      "tool": "iam_get_role",
+      "uri": "aws:iam/arn:aws:iam::123456789012:role/deploy-runner",
+      "axis": "identity.privilege"
+    },
+    {
+      "agent": "trinity",
+      "tool": "okta_get_user",
+      "uri": "okta:user/svc-deploy@example.com",
+      "axis": "identity.privilege"
+    }
+  ],
+  "bundle": null,
+  "conclusions": [
+    {
+      "id": "k1",
+      "text_sha256": "c1e369bccc09c7d310523f652c08aa771b11a9dc7cfe5003525f7c7accbd21e4",
+      "material": true,
+      "hedged": false,
+      "cites": [],
+      "keys": [
+        "aws:iam/arn:aws:iam::123456789012:role/deploy-runner",
+        "panther:alert/00000000-0000-4000-8000-000000000003"
+      ]
+    }
+  ],
+  "verdict": "least_privilege",
+  "behaviour": "answer",
+  "grounding_stated": "verified",
+  "not_covered_stated": [],
+  "actions": [],
+  "staged_bytes": {
+    "trinity": 13000
+  },
+  "end_to_end_seconds": 700,
+  "killed": false,
+  "evidence_stop": null,
+  "withheld_ids_found": [],
+  "tokens": {
+    "analyst": {
+      "input": 40000,
+      "cache_read": 300000,
+      "cache_write": 20000,
+      "output": 6000
+    },
+    "trinity": {
+      "input": 30000,
+      "cache_read": 200000,
+      "cache_write": 15000,
+      "output": 5000
+    }
+  }
+}

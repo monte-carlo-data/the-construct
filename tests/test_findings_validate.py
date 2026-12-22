@@ -44,6 +44,11 @@ def allow_set() -> set[str]:
     return fv.parse_allow_set(PROTOCOL_TEXT)
 
 
+@pytest.fixture(scope="module")
+def kinds() -> set[str]:
+    return fv.parse_evidence_kinds(SCHEMA_TEXT)
+
+
 # ---------------------------------------------------------------------------
 # Doc parsers — the roster / allow-set / matrix come from the docs, never code
 # ---------------------------------------------------------------------------
@@ -63,8 +68,11 @@ class TestDocParsers:
         assert "7 — Security Operations" in domains
 
     def test_allow_set_parses_from_protocol(self, allow_set, roster):
-        assert len(allow_set) == 12
+        assert len(allow_set) == 13
         assert allow_set <= roster
+        # The catch-all row is per plane: security-steve for interactive Claude Code, concierge
+        # for the container plane.
+        assert {"security-steve", "concierge"} <= allow_set
         # Emit-only agents and sensors are never route targets.
         for slug in ("tank", "cypher", "tracer", "on-call", "panther", "wing"):
             assert slug not in allow_set
@@ -75,6 +83,13 @@ class TestDocParsers:
 
     def test_contract_self_check_is_clean(self):
         assert fv.check_contract(SCHEMA_TEXT, PROTOCOL_TEXT) == []
+
+    def test_evidence_kinds_parse_from_schema(self, kinds):
+        assert kinds == {"exploitation-observed", "reachability", "posture", "telemetry",
+                         "vendor-advisory", "human-verdict"}
+
+    def test_evidence_kinds_parse_is_empty_without_the_section(self):
+        assert fv.parse_evidence_kinds("# Shared Findings Schema\n\n## Evidence\n\nnone\n") == set()
 
 
 # ---------------------------------------------------------------------------
@@ -190,6 +205,48 @@ class TestValidateFinding:
         path.write_text("# just a doc, no frontmatter\n")
         data, reason = fv.load_frontmatter(path)
         assert data is None and reason == "no frontmatter"
+
+
+# ---------------------------------------------------------------------------
+# Evidence kinds — optional, additive, validated only when present
+# ---------------------------------------------------------------------------
+
+class TestEvidenceKinds:
+    def _run(self, evidence, roster, domains, allow_set, kinds):
+        data = _good() | {"evidence": evidence}
+        path = Path(f"findings/{data['id']}.md")
+        return fv.validate_finding(path, data, roster, domains, allow_set, {}, kinds=kinds)
+
+    def test_untyped_evidence_still_passes(self, roster, domains, allow_set, kinds):
+        assert self._run(_good()["evidence"], roster, domains, allow_set, kinds) == []
+
+    def test_each_kind_in_vocab_passes(self, roster, domains, allow_set, kinds):
+        for kind in sorted(kinds):
+            ev = [{"system": "url", "url": "https://example.com/x", "kind": kind}]
+            assert self._run(ev, roster, domains, allow_set, kinds) == [], kind
+
+    def test_unknown_kind_is_rejected_with_the_vocab(self, roster, domains, allow_set, kinds):
+        ev = [{"system": "aikido", "url": "https://app.aikido.dev/x", "kind": "cvss"}]
+        errs = self._run(ev, roster, domains, allow_set, kinds)
+        assert len(errs) == 1 and errs[0].startswith("evidence[0].kind 'cvss' not in vocab"), errs
+        assert "exploitation-observed" in errs[0]
+
+    def test_mixed_typed_and_untyped_items(self, roster, domains, allow_set, kinds):
+        ev = [{"system": "url", "url": "https://example.com/a"},
+              {"system": "wiz", "url": "https://app.wiz.io/x", "kind": "posture"},
+              {"system": "url", "url": "https://example.com/b", "kind": "nope"}]
+        errs = self._run(ev, roster, domains, allow_set, kinds)
+        assert errs == [f"evidence[2].kind 'nope' not in vocab {sorted(kinds)}"]
+
+    def test_kind_check_is_skipped_when_no_vocab_is_given(self, roster, domains, allow_set):
+        data = _good() | {"evidence": [{"system": "url", "url": "https://example.com/a", "kind": "nope"}]}
+        assert _validate(data, roster, domains, allow_set) == []
+
+    def test_evidence_shape_is_checked(self, roster, domains, allow_set, kinds):
+        assert self._run("https://example.com/a", roster, domains, allow_set, kinds) == [
+            "evidence must be a list, got str"]
+        assert self._run(["https://example.com/a"], roster, domains, allow_set, kinds) == [
+            "evidence[0] must be a mapping, got str"]
 
 
 # ---------------------------------------------------------------------------

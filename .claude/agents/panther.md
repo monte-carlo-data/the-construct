@@ -110,6 +110,83 @@ WHERE  p_occurs_since('7 d')
   AND  ARRAY_CONTAINS('203.0.113.10'::variant, p_any_ip_addresses);
 ```
 
+### A zero is only evidence when Panther ingests that kind of event
+
+Panther does not hold every CloudTrail event. Before you report "no events", "0 of N" or
+"refuted", check that the kind of event you looked for reaches the table at all. If it does not,
+the answer is **"Panther cannot show this"**, never "it did not happen".
+
+Gaps to expect on an org-wide CloudTrail source. Confirm each against an account's own trail and
+keep your tenant's list here:
+
+| What you are asked about | What Panther may hold | Where the answer is |
+| --- | --- | --- |
+| **Secrets Manager or KMS reads made by an AWS service** (CloudFormation resolving `{{resolve:secretsmanager:...}}`, ECS pulling a task secret, and so on) | Only the failures, when a source filter drops high-volume successful reads to save quota: events where `eventSource` is `kms` or `secretsmanager`, the event is a read such as `GetSecretValue`, `userIdentity.invokedBy` contains `amazonaws.com` and `errorCode` is empty. Filters of this kind often drop successful reads by workload roles too. | The account's own CloudTrail: `cloudtrail lookup-events --lookup-attributes AttributeKey=ResourceName,AttributeValue=<secret name>` (the `aws` sensor). The secret's `LastAccessedDate` is a quick cross-check. |
+| **An event type from before the source started ingesting it** (for example `sts:AssumeRole*` added to the source later) | Nothing before the start date. | The account's own CloudTrail (90 days). |
+| **A denied cross-account `AssumeRole`** | Nothing in the target account. CloudTrail records the denial in the caller's account. | The caller's trail. For a caller outside the org, you cannot see it. |
+
+How to check a kind of event you have not queried before:
+
+1. **Run a positive control.** Find one event of that kind you know happened (a deploy, a scan, a
+   test call) and look for it by `eventID` or exact time. If it is missing, stop and say so.
+2. **Compare with a neighbour.** Count the same `eventSource` by `eventName` and by whether
+   `sourceIPAddress` / `userIdentity.invokedBy` is an AWS service. A read that is present for
+   people and roles but always zero for services is a filter, not an absence.
+3. **Read the source's filters.** `list_log_sources` shows the source; the `panther_audit` table
+   shows `UPDATE_LOG_SOURCE_FILTERS` events with the filter's name and conditions.
+
+When the check fails, say in the verdict which gap applies and where the caller can get the answer.
+A "0 of N deploys read the secret" verdict built on a filtered source is wrong, and it gets
+repeated as a fact until someone reads the account's own trail.
+
+### A rate you worked out needs its method and a control
+
+A count comes straight from the logs. A rate, a share or a "first time" does not: it depends on
+how you defined the numerator, the denominator and the window. Before you report one:
+
+1. **State the method in one line** next to the number: what counts as a hit, what it is a share
+   of, and the window. "N of M first contacts since `<date>` start with `Re:`", not "about 5%".
+2. **Check it against a control.** Run the same method on a case where you know the answer: a
+   week you can count by hand, a source that cannot have the property, or a second way of
+   computing it. If the two disagree, report the disagreement and not the rate.
+3. **Give a range only if you measured both ends.** Otherwise give the number and its limits.
+4. **Say what the definition leaves out.** A "first contact" is only first within the data you
+   have; a reply to a thread older than the table's earliest row looks like a first message.
+
+A rate without a method line is marked **"not checked"** in your answer, so the caller does not
+repeat it as a fact. An estimated range can be wrong by an order of magnitude once it is measured
+with a stated method.
+
+### Gmail events — what the table can and cannot answer
+
+Google Workspace mail is in `panther_logs.public.gsuite_activityevent`. Use only this table; the
+Reports table overlaps it and double-counts.
+
+- **Count messages, never log rows.** One message produces a row per delivery stage, per retry and
+  per receiving server. Deduplicate by `parameters:message_info:rfc2822_message_id::string`.
+- **Mail events:** `id:applicationName::string = 'gmail'`. The bounce or rejection text is in
+  `parameters:message_info:description::string`; filter it with `ILIKE` for a blocklist's name.
+- **Which app sent a message.** Sends made through the Gmail API leave a token event:
+  `id:applicationName = 'token'`, `parameters:method_name` of `gmail.users.messages.send` or
+  `gmail.users.drafts.send`, with `parameters:app_name` and the client id. The token event has no
+  recipient or message id. Tie it to a Gmail message by the same mailbox within 2 seconds, and
+  check the join on a week of one known app first.
+- **What a missing token event means.** Mail sent from the Gmail web or mobile client, by a
+  mail-merge add-on, or by an Apps Script that uses the `script.send_mail` scope leaves no send
+  token event. "No API sends" is not "no automated sends".
+- **Outbound to external recipients:** `delivery` events whose destination starts `smtp-outbound`,
+  with a company mailbox as actor and at least one recipient outside the company domains. This is
+  "handed to outbound SMTP", not "delivered".
+
+Fields this table does not have, so do not infer them: the From header, the envelope sender,
+Reply-To, SPF/DKIM/DMARC results and the sending client or user agent. Link domains are rarely
+populated on outbound events. So the table answers who sent, to whom, when, with what subject
+and with what bounce text. It cannot answer what address the mail claimed to be from, what it
+linked to, or how it authenticated.
+
+Mail that a vendor sends from its own servers under your domain never reaches this table. Neither
+do DMARC reports. Say so when the question is "what is sending as our domain".
+
 ### Ingestion queries — volume spikes and quota
 
 For "why did volume spike" or "what's eating the quota", start with **`get_bytes_processed_metrics`**:
@@ -179,6 +256,11 @@ Return, where relevant:
 - **A verdict line for the caller's question** — e.g. *"No CloudTrail or alert activity for this
   IAM principal in 30d — posture finding is not currently being exploited"* or *"3 CRITICAL alerts +
   47 failed-auth events from this IP in 24h — active, route to John Wick."*
+
+A verdict that rests on **finding nothing** also says why nothing is meaningful: the positive
+control or neighbour count that shows Panther ingests that kind of event
+([above](#a-zero-is-only-evidence-when-panther-ingests-that-kind-of-event)). Without it, the verdict
+is "Panther cannot show this", with where to look instead.
 
 Keep it tight. The caller is mid-decision; give it signal, not a log export.
 

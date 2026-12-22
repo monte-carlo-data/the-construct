@@ -35,7 +35,7 @@ JSON-serializable** — no YAML anchors, custom tags, or other YAML-only constru
 | `subject` | string | yes | The thing the finding is *about*: a resource, person, repo, vendor, account, endpoint. An identifier — **never a data dump**. |
 | `owner` | string | yes | Resolved team or person responsible for `subject`, or `unknown` if unresolved. |
 | `status` | enum | yes | One of [`open`, `handed-off`, `escalated`, `resolved`](#status-vocabulary). |
-| `evidence` | list of objects | yes | Links to systems of record. May be empty (`[]`). Each item: `{ system, url, note? }`. See [evidence](#evidence). |
+| `evidence` | list of objects | yes | Links to systems of record. May be empty (`[]`). Each item: `{ system, url, note?, kind? }`. See [evidence](#evidence). |
 | `suggested_next` | list of slugs | yes | Agents that should act next. May be empty (`[]`). The A2A *task*. Each is a roster slug. |
 
 The markdown **body** (after the closing `---`) is free-form but SHOULD follow:
@@ -77,8 +77,9 @@ obvious. Use the **owning agent** column to sanity-check that `agent` and `domai
 | `7 — Security Operations` | john-wick (incident response), oracle (shadow AI / exposed endpoints), morpheus (awareness/training), on-call (page triage, emit-only), analyst (detection validation/triage, emit-only) |
 | `8 — Software Development Security` | cypher (secrets-in-code, deps, SDLC, SAST density), sentinel (secure-build gate, emit-only) |
 
-`security-steve` is the cross-domain concierge/orchestrator and does not own a single domain; when
-Steve emits a finding it carries the domain of the underlying issue.
+`security-steve` (interactive Claude Code) and `concierge` (the headless agent runtime) are the
+cross-domain concierge/orchestrators and do not own a single domain; when either emits a finding it
+carries the domain of the underlying issue.
 
 ---
 
@@ -130,7 +131,8 @@ roster prevents dead handoffs to misspelled or non-existent agents.
 | `wing` | SaaS-posture / SSPM-ITDR sensor (**sensor tier**, emit-only — see note below) |
 | `bedrock` | DSPM / data-security sensor (**sensor tier**, emit-only — see note below) |
 | `aws` | Cloud control-plane sensor (**sensor tier**, emit-only — see note below) |
-| `security-steve` | Cross-domain concierge / orchestrator |
+| `security-steve` | Cross-domain concierge / orchestrator — the **local plane** (interactive Claude Code) |
+| `concierge` | Cross-domain leader / orchestrator — the **container plane** (headless agents on a queue-backed runtime) |
 
 > **Emit-only agents.** `cypher`, `tank`, `trainman`, `smith`, `logos`, `sentinel`, `tracer`, `on-call`, `analyst`, and `skidbladnir` are valid values for the `agent` field
 > (they *emit* findings) but are deliberately **absent from the matrix route-target allow-set** — no
@@ -223,7 +225,7 @@ roster prevents dead handoffs to misspelled or non-existent agents.
 > - **They cannot emit.** Because they are absent from this roster, a finding claiming
 >   `agent: dozer` **fails validation** (`agent ... not in SCHEMA roster`). That is the intended
 >   behavior, not a gap: a finding attributed to an engineering agent is either a mistake or forged.
-> - **The allow-set is unchanged** — still the same 12 route targets. Adding this line-up changes no
+> - **The allow-set is unchanged** — still the same 13 route targets. Adding this line-up changes no
 >   row, so no regeneration is needed (see
 >   [HANDOFF_PROTOCOL.md → Rule 2](HANDOFF_PROTOCOL.md#rule-2--suggested_next-is-validated-against-the-matrix-not-just-the-roster)).
 >
@@ -300,5 +302,29 @@ the agent→tool axis; A2A is the agent→agent axis — different problems.
 | `system` | yes | System of record: `wiz`, `aikido`, `okta`, `github`, `linear`, `slack`, `aws`, or `url`. |
 | `url` | yes | Direct link to the evidence in that system. |
 | `note` | no | Short human note about what the link shows. |
+| `kind` | no | What the evidence says about the risk, one of the [evidence kinds](#evidence-kinds) below. Optional and additive (schema stays v1); validated only when present. |
 
 Empty evidence (`[]`) is allowed but discouraged — a finding with no evidence is hard to act on.
+
+### Evidence kinds
+
+`severity` says how bad; `kind` says **why we believe it**. A `high` with only `vendor-advisory`
+evidence ("the CVSS says so") and a `high` with `exploitation-observed` evidence ("the SIEM saw the
+endpoint hit") are different risks, and a downstream reader (Keymaker re-scoring, a later review, a
+human) can tell them apart from the frontmatter alone instead of the prose. Observed attack
+attempts are evidence of exposure, not proof of compromise; the kind records which one it is.
+
+| Kind | What it is | Typically set by |
+|---|---|---|
+| `exploitation-observed` | Telemetry shows the weakness being exercised against you: an exploit attempt on the endpoint, a credential used, a payload matched. | `analyst` (SIEM), `tank` Step 2d, `panther` |
+| `reachability` | The attack path is (or is not) actually reachable: the port is open to the Internet, the vulnerable function is called, the role can be assumed. | `tank` Step 1e, `switch`, `neo` |
+| `posture` | A configuration or inventory read: the SG rule, the IAM policy, the DSPM classification, the OAuth grant. | `merovingian`, `bedrock`, `trinity`, `wing`, `niobe`, `oracle` |
+| `telemetry` | An observed event that is not itself exploitation: the alert that fired, a login, a rate-limit error, a log-source gap. | `analyst`, `panther`, `on-call` |
+| `vendor-advisory` | The published vulnerability record or vendor notice: NVD / CVE record, GHSA, a threat-intel briefing, a scanner's CVE card. | `tank`, `cypher` |
+| `human-verdict` | A person's recorded decision: an earlier FP confirmation, an accepted risk, a reviewer's ✅. | `analyst` (prior verdict), `keymaker` |
+
+This is distinct from the evidence **bundle** contract's `type` ([EVIDENCE.md](EVIDENCE.md#evidence-types):
+`live_observation` / `reviewed_reference` / `historical_conclusion`), which classes an item by
+freshness and whether it can support a claim. A finding's `kind` classes a link by what it proves.
+The two meet in the Analyst: a `live_observation` SIEM read becomes a `telemetry` or
+`exploitation-observed` link on the finding it emits.

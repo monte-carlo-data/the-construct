@@ -135,6 +135,27 @@ Every Slack escalation is **drafted, never auto-sent** — the engineer confirms
 
 ---
 
+## Persephone: security claims and evidence
+
+A threat model records the promise as well as the attack path. Stable claim IDs (`C-`) link to
+assumptions (`A-`), threats (`T-`) and verification evidence (`E-`). Each claim names its scope,
+limitations and owner, and is **supported**, **unverified** or **contradicted**. Support is bounded
+to the observed path and revision; a proposed test, an author's assertion, or a passing API test
+does not prove an export worker preserves the same tenant boundary.
+
+For multi-tenant designs, Persephone explicitly checks relevant queued jobs, shared caches, pooled
+connections, backup/restore and support access. It proposes negative scenarios with expected
+outcomes and owners. Missing components are not applicable; missing evidence is unverified.
+Effective application-layer controls can support a claim without a mandated RLS or per-tenant
+database design. Threat modeling does not authorize live attack or restore drills.
+
+Update/review preserves IDs, prior evidence and accepted-risk history, records invalidated
+assumptions, and reopens linked threats when current evidence contradicts the control. Legacy
+models gain these tables incrementally. Formal acceptance stays with `/keymaker`; the model is not
+a security approval, and acceptance does not turn a contradicted claim into supported.
+
+---
+
 ## If it seems like nothing happened
 
 - **Wrong stage/target.** `/hamann` on a branch with no IaC, or `/bane` with no workflow change, has

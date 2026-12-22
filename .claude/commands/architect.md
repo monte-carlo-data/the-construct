@@ -91,8 +91,24 @@ Ready to run PR security review:
 - PR: <pr_url>
 - SDD context: <sdd_url or "none">
 - Context repos: <slugs or "none">
+- Repo security context: <.security/context.md: loaded (exposure, data classes, review age) or "none">
 - Notifications: <enabled or suppressed>
 ```
+
+**Repo security context.** Before the run, read the PR repo's `.security/context.md`. It is the
+owning team's statement of purpose, exposure, authentication, data classes, owner and trust
+boundaries. The review script loads it into the prompt automatically from the **base branch's**
+commit (never the PR head, so a change cannot supply the context it is scored against; a file
+that only exists in the PR is "proposed" and reviewed as part of the diff), fenced as untrusted
+data with unknown sections dropped, and honours `## Accepted risks` only for risk-register ids.
+When you want it yourself for Step 5, load it the same way, from the base branch and through the
+review script's own reader, never by `Read`ing the raw file from the PR head, so the same rules
+apply. Then score likelihood and impact against the stated exposure and data classes, say which
+section you relied on, and raise it as a finding when the diff contradicts the file
+(internal-only but the change adds a public route). It records intent; Bedrock records where data
+actually is, and a disagreement between the two is reported, never silently resolved. **Absent
+file: a one-line note** ("no `.security/context.md`; severity from the diff alone") and proceed;
+never a failure. Stale (no `reviewed:` date or over 180 days): use it and say so.
 
 ---
 
@@ -226,8 +242,10 @@ A Linear ticket is the intake path for every verdict above `Not Required` — it
 owner, and survives a scrolled-past channel. `#security-helpdesk` is for **questions**, not intake:
 answer them there, but still point the author at a ticket.
 
-Never tell an author that a label, tag, or Security approval on the PR unblocks the merge.
-Security does not sign off — the reviewing team owns the merge decision with our findings in hand.
+Never tell an author that a label or tag unblocks the merge. Where the repo's CODEOWNERS includes
+your security team, say plainly that the PR needs a Security approval to merge and that a Security
+ticket is how to ask for it; elsewhere the reviewing team owns the merge decision with our
+findings in hand.
 
 Some repos wire this reusable into a **merge gate they own** and give it a bypass label that any of
 the repo's writers can apply. Do not treat such a label as a Security sign-off, and never advise an
@@ -246,6 +264,26 @@ For each question, help the user understand:
 - The confidence score — if it shows 70–79%, flag that the finding requires specific conditions to be exploitable and may need the engineer's judgment to dismiss
 
 Note that questions below 70% confidence are suppressed from the PR comment entirely. If the user asks why a question from the JSON isn't in the comment, this is why. The full list is always in `pr_review_output.json`.
+
+### Architecture diagram
+
+The run uploads `pr_review_architecture.drawio` in the `pr-review-results` artifact. Do not leave
+it there: a diagram nobody looked at is not part of the review.
+
+1. Download it: `gh run download <run-id> -n pr-review-results -R <repo>`.
+2. Bring it to your architecture diagram convention: trust zones as groups, one consistent
+   palette, a mechanism label on every connection, each finding pinned to the file or component
+   it names. The pipeline's output usually has the components but not the zones or the labels;
+   add them.
+3. Export at 2× (`drawio -x -f png -s 2 -p 1 …`), crop, and look. Fix overflowing text and labels
+   that land on boxes before anyone sees it.
+4. When the review is recorded in your security repo (a `reviews/<slug>/` folder, a decisions
+   file from Step 5B, or a ticket that links the repo), commit the `.drawio` and the
+   `.drawio.png` next to it and embed the PNG plus an ASCII version (120 columns) in the
+   markdown. When nothing is recorded in the repo, attach the PNG to the PR comment thread or the
+   ticket instead.
+5. If the run produced no artifact (an older workflow, or a failed run), draw it yourself from the
+   diff and the inputs, to the same convention.
 
 ### Notifications
 
@@ -398,6 +436,9 @@ title and body — the reviewer uses both as input.
 - If the PR is already merged or closed, the review can still be run retroactively —
   the diff remains accessible via the GitHub API.
 - For setup details, refer to your PR-review workflow's README.
+- Every review ends with a draw.io diagram to your architecture diagram convention (Step 5,
+  "Architecture diagram"): the pipeline's `pr_review_architecture.drawio` brought to the
+  convention, exported at 2×, inspected, and committed or attached with the review.
 
 ---
 

@@ -361,11 +361,11 @@ class TestRecurringFp:
 class TestLive:
     def test_real_ledger_runs_clean_no_drift(self):
         report = _mod.build_report(_mod.MIN_SIGNAL_DEFAULT)
-        # today the allow-set is consistent (12 targets) -> no drift proposal.
+        # today the allow-set is consistent (13 targets: the original 12 plus concierge on row 19) -> no drift proposal.
         assert report["A_allowset"]["drift"] is False, \
             f"live allow-set drift: {report['A_allowset']['matrix_only']} / " \
             f"{report['A_allowset']['block_only']}"
-        assert len(report["A_allowset"]["derived"]) == 12
+        assert len(report["A_allowset"]["derived"]) == 13
 
     def test_real_ledger_has_no_off_matrix_hops(self):
         report = _mod.build_report(_mod.MIN_SIGNAL_DEFAULT)

@@ -966,10 +966,10 @@ If not `--dry-run` and there is something to report, offer:
 
 > "Post this standup digest to **#security-helpdesk**? (Y/N)"
 
-On confirmation, draft the post to `#security-helpdesk` via the Slack MCP
-(`mcp__slack__slack_send_message_draft` or your equivalent send tool). If the Slack MCP isn't
-authenticated, give the user the digest text to paste manually (same fallback as Step 4). Never post
-without confirmation.
+On confirmation, draft it in `#security-helpdesk` with `mcp__slack__slack_send_message_draft` (or
+your equivalent draft tool) and tell the user the draft is waiting for them to send. If the Slack
+MCP isn't authenticated, give the user the digest text to paste manually (same fallback as Step 4).
+Never send directly: a person sends the message.
 
 ---
 
@@ -987,8 +987,9 @@ After any review that returns **Required** or **Recommended**, offer:
 
 ### Slack notification
 
-Post to **#security-helpdesk** using the `mcp__slack__slack_send_message_draft` tool (or equivalent
-send tool available in the Slack MCP).
+Draft the message in **#security-helpdesk** with `mcp__slack__slack_send_message_draft` (or the
+equivalent draft tool in your Slack MCP), and tell the user the draft is waiting for them to send.
+Never send directly: a person sends the message.
 
 If the Slack MCP is not authenticated (tool returns an auth error), tell the user and provide
 the message text to copy-paste manually into #security-helpdesk:
@@ -1096,7 +1097,7 @@ Session summary:
 - Security Steve does not own the SDD review-tracking log. For full SDD queue management, use your
   dedicated SDD-review workflow.
 - PR fetching uses `gh api` — the user must be authenticated via `gh auth login`.
-- Slack notifications use `mcp__slack__slack_send_message_draft`. The Slack MCP is registered but
+- Slack notifications are drafts (`mcp__slack__slack_send_message_draft`) the user sends. The Slack MCP is registered but
   requires OAuth — if auth fails, provide copy-paste message text and direct the user to
   #security-helpdesk. To re-authenticate, configure your Slack MCP server.
 - If the review surfaces a need to host or deploy an internal app, route it per your internal

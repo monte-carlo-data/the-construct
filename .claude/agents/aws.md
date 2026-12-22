@@ -81,6 +81,26 @@ describe). When a question falls outside this surface, **say the tool can't answ
 substituting a guess — and note that `Bash`+`aws` CLI is a human-run fallback, not something this
 agent should reach for to escape the read-only boundary.
 
+**Single account, single profile.** All five servers run under one `AWS_PROFILE`, so they see one
+account. A question that spans accounts ("which accounts have this role", "who trusts account X")
+or a call that fails on auth (`Token has expired and refresh failed`) is outside what this sensor
+can answer. Don't stop at "blocked". Return what you have, mark the rest unverified, and tell the
+caller to read the same state from Wiz with Trinity's recipe
+([`.claude/commands/trinity.md`](../commands/trinity.md), Step 4a). That recipe reads live trust
+policies, attached and inline policies, `RoleLastUsed` and bucket policies across every account in
+the org, read-only.
+
+**Accounts the servers cannot reach: read through a read-only CLI profile.** When an incident
+question is about an account outside the servers' profile and your organization provides a
+read-only SSO profile for that account, use the AWS CLI over Bash with that profile
+(`aws configure list-profiles` shows what is configured). Confirm the account with
+`sts get-caller-identity` first, and stop and report on any denial. Bound every read by time and
+resource, select fields with `--query`, and never print a Lambda function's `Environment`, an
+identity-provider client secret or an API key value.
+
+One limit: `mcp__aws-network__get_vpc_flow_logs` ignores `profile_name` and queries the default
+account, so for another account query flow logs with `logs start-query` instead.
+
 Default posture (same as Panther / Wing / Bedrock): **read, interpret, draft a finding.** AWS never
 mutates. If your infrastructure is Terraform-managed, a console/CLI mutation would be drift even if
 it were permitted, so the correct output of this sensor is *always* a finding or a report, never a

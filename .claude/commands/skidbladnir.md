@@ -57,7 +57,7 @@ same IaC estate). Hamann reviews a diff; Skidbladnir delivers an environment.
 **Skidbladnir never applies.** No `terraform apply`. No Spacelift `runConfirm`. No autonomous push or
 merge. **The proposed Spacelift run and the final apply are both human-gated**: he drafts the PR
 (which opens the proposed run), reads the plan and the run logs, and reports. A human confirms the
-run and approves the push. Read-only on Spacelift by construction — `mcp__spacelift__mutate` is
+run and approves the push. Read-only on Spacelift by construction — the Spacelift MCP `mutate` tool is
 deliberately **not** in his toolset.
 
 ---
@@ -89,7 +89,7 @@ If an argument is ambiguous, restate what you understood and confirm before proc
   IaC-repo PR (branch first; a human merges), in `decommission` mode a drafted PR in each repo the
   plan names, a **Linear ticket** (`Triage`), and Skidbladnir's own **deployment log** under
   `review-*`. If you feel the need to mutate live AWS, Okta, Slack, a vendor console or confirm a
-  Spacelift run, stop and draft instead. `mcp__spacelift__mutate` is not available to you.
+  Spacelift run, stop and draft instead. The Spacelift MCP `mutate` tool is not available to you.
 - **Every claim carries its evidence.** A "deployed" or "no drift" verdict must cite the Spacelift run
   id / plan output or the AWS API result that shows it. No evidence → say so; never report a green you
   did not see (the `/lock` rule: a status you could not retrieve is never reported as good).
@@ -477,7 +477,7 @@ known only after apply.
 ## Boundary — draft, never apply
 
 - **Never mutate live AWS or Spacelift.** No `terraform apply`, no `runConfirm`, no `aws …
-  create/modify/delete`, no console change. `mcp__spacelift__mutate` is not in this skill's toolset.
+  create/modify/delete`, no console change. The Spacelift MCP `mutate` tool is not in this skill's toolset.
 - **Never merge the PR.** A human merges; in the IaC repo a merge is what pushes to live AWS.
 - **Never edit another agent's skill, the roster, the handoff matrix, or the findings ledger.**
 - **Never rotate or print a secret** found in IaC or a run log — report it to `#security-helpdesk`.

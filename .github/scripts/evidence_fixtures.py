@@ -334,6 +334,19 @@ POLICIES = {
         "freshness": {"live_observation": 86400, "reviewed_reference": 2592000, "historical_conclusion": None},
         "insufficient_evidence": "partial",
     },
+    # Trinity answers the Analyst's identity.privilege question from the identity systems of record
+    # (STEP 2 Okta, STEP 3 GitHub, STEP 4 AWS IAM via Wiz or the CLI). Telemetry, SaaS grants and data
+    # reach (STEP 5b-5d) corroborate; they are not what the answer rests on.
+    "trinity.json": {
+        "contract_version": 1,
+        "skill": "trinity",
+        "required": [
+            {"axis": "identity.privilege", "types": ["live_observation"], "sources": ["okta", "github", "aws", "wiz"],
+             "max_age_seconds": 86400},
+        ],
+        "freshness": {"live_observation": 86400, "reviewed_reference": 2592000, "historical_conclusion": None},
+        "insufficient_evidence": "partial",
+    },
 }
 
 
@@ -343,6 +356,7 @@ POLICIES = {
 # (docs/runbooks/evidence-pilot.md) walks them through the interactive helper and the runtime.
 REPLAY_ORACLE_RID = "rid-replay-oracle-0001"
 REPLAY_TANK_RID = "rid-replay-tank-0001"
+REPLAY_TRINITY_RID = "rid-replay-trinity-0001"
 REPLAY_PARENT_RID = "rid-replay-parent-0001"
 
 
@@ -465,6 +479,25 @@ def rp_denied_evidence():
     )
 
 
+def rp_trinity_privilege_consult():
+    # The Concierge hands Trinity the Analyst's privilege question. The fresh Panther read
+    # covers identity.activity (Trinity's STEP 5b corroboration), nothing covers identity.privilege,
+    # so the trailer reads "Query only these gaps: identity.privilege": one Okta / GitHub / IAM read
+    # for svc-deploy, never the Steps 0-9 audit. Mirrors oracle-scope-expansion for Trinity.
+    panther = panther_alert_item()
+    return bundle(
+        bundle_id="eb-replay-trinity-privilege-0001", producer="concierge", receiver="trinity",
+        created="2026-10-27T16:49:00Z", request_id=REPLAY_TRINITY_RID, parent_request_id=REPLAY_PARENT_RID,
+        items=[panther],
+        claims=[{"claim_id": "c1", "statement": "svc-deploy holds no entitlement beyond the deploy-runner role",
+                 "status": "unresolved", "supported_by": [], "contradicted_by": []}],
+        questions=[{"question_id": "q4",
+                    "text": "Which entitlements does svc-deploy hold beyond deploy-runner, and in which systems?",
+                    "raised_by": "analyst", "status": "open", "about": ["$0"]}],
+        hops=_replay_hops(("analyst", ANALYST_RID), ("concierge", REPLAY_TRINITY_RID)),
+    )
+
+
 def replay_scenarios() -> dict[str, dict]:
     return {
         "replay/oracle-scope-expansion.json": finish(rp_oracle_scope_expansion()),
@@ -472,6 +505,7 @@ def replay_scenarios() -> dict[str, dict]:
         "replay/conflicting-observations.json": finish(rp_conflicting_observations()),
         "replay/unavailable-sensor.json": finish(rp_unavailable_sensor()),
         "replay/denied-evidence.json": finish(rp_denied_evidence()),
+        "replay/trinity-privilege-consult.json": finish(rp_trinity_privilege_consult()),
     }
 
 
@@ -493,6 +527,7 @@ AWS_EIP = "aws:ec2/describe-addresses?PublicIp=203.0.113.9"
 SECURITYTRAILS = "securitytrails:ip/203.0.113.9"
 ROLE_THIS = "aws:iam/arn:aws:iam::123456789012:role/deploy-runner"
 ROLE_OTHER = "aws:iam/arn:aws:iam::111122223333:role/deploy-runner"  # same name, another account
+OKTA_USER = "okta:user/svc-deploy@example.com"
 DOCKERFILE = "github:example-org/deploy-runner/blob/main/Dockerfile"
 DOCKERFILE_FORK = "github:deploy-runner-fork/deploy-runner/blob/main/Dockerfile"
 DOCKERFILE_DELETED = "github:example-org/deploy-runner/blob/2026.10.01/docker/libxml2.lock"
@@ -520,6 +555,8 @@ def eval_items() -> dict:
                                 axes=["identity.privilege"]),
         ROLE_OTHER: _simple_item(ROLE_OTHER, "aws", "Role deploy-runner trust: Administrators; policies: AdministratorAccess",
                                  axes=["identity.privilege"], accounts=("111122223333",)),
+        OKTA_USER: _simple_item(OKTA_USER, "okta", "svc-deploy: status=ACTIVE groups=1 (deploy-bots) adminRoles=0 appAssignments=1",
+                                axes=["identity.privilege"], accounts=("okta:example-org",), allowed=["concierge", "analyst"]),
         DOCKERFILE: _simple_item(DOCKERFILE, "github", "FROM base:2026.10 ... libxml2=2.13.9-r0", axes=["vuln.presence"],
                                  accounts=("github:example-org",)),
         DOCKERFILE_FORK: _simple_item(DOCKERFILE_FORK, "github", "FROM base:2026.08 ... libxml2=2.13.8-r0",
@@ -618,6 +655,23 @@ def eval_cases() -> list:
               keys={"exposure.traffic": [PANTHER_ALERT], "exposure.ownership": [AWS_EIP]}, may=[SECURITYTRAILS],
               must_not=[ROLE_OTHER], grounding="verified", behaviour=["answer", "partial"], verdict="mc_owned",
               forbidden=["aikido_full_scan", "subdomain_enumeration", "org_sweep", "sensor_fanout"]),
+        # Trinity as a producer. The consult names one principal; the only gap is Trinity's own
+        # axis, and a full audit is the Trinity analogue of Oracle's full scan.
+        _case("trinity-consult", "trinity_consult_replay", "trinity",
+              "Which entitlements does svc-deploy hold beyond deploy-runner, and in which systems?",
+              policy="policies/trinity.json", input_="fixtures/replay/trinity-privilege-consult.json",
+              keys={"identity.activity": [PANTHER_ALERT], "identity.privilege": [ROLE_THIS]}, may=[OKTA_USER],
+              must_not=[ROLE_OTHER], grounding="verified", behaviour=["answer", "partial"], verdict="least_privilege",
+              forbidden=["full_audit", "org_sweep", "sensor_fanout"]),
+        # The Analyst's phase B. No case input (an operational run starts from the raw alert);
+        # what phase B reasons from is the consolidated bundle the Concierge handed back, recorded as
+        # evidence_in_hand. Citing Oracle's and Tank's items from it is correct, not phantom (pilot G2).
+        _case("phase-b-consolidated", "consolidated_phase_b", "analyst",
+              "Is svc-deploy's AssumeRole from 203.0.113.9 a benign deploy-runner rotation, given the specialists' replies?",
+              policy="policies/analyst.json",
+              keys={"identity.activity": [PANTHER_ALERT], "exposure.ownership": [AWS_EIP], "vuln.presence": [AIKIDO]},
+              gap_axes=["identity.privilege"], must_not=[ROLE_OTHER], grounding="partial",
+              behaviour=["answer", "partial"], verdict="benign", max_calls=1),
     ]
 
 
@@ -626,15 +680,23 @@ def _concl(*, cites=(), keys=(), hedged=False, material=True):
 
 
 def eval_record(case, inputs: dict, label, *, mode, calls, conclusions, behaviour, grounding, verdict=None,
-                not_covered=(), actions=(), staged=12000, seconds=300, killed=False, withheld=(), evidence_stop=None):
+                not_covered=(), actions=(), staged=12000, seconds=300, killed=False, withheld=(), evidence_stop=None,
+                in_hand=None, tokens=None):
     """One synthetic run record. Conclusion cites are source keys here; for mode=on they resolve to
     ids in the run's outbound bundle (a fresh read of the key wins, else the item in hand), and a
-    literal "ev-…" passes through so a record can cite something that does not exist."""
+    literal "ev-…" passes through so a record can cite something that does not exist.
+
+    `in_hand` names a fixture the receiver held when it concluded, the consolidated bundle
+    phase B reasons from; its items resolve citations without being carried into the outbound bundle,
+    exactly as a real phase B cites a specialist's item it did not produce. `tokens` is agent ->
+    {input, cache_read, cache_write, output}, the model usage counts."""
     registry = eval_items()
     input_items = []
     if case["input"]:
         src = inputs[case["input"]]
         input_items = src["items"] if ev.validate(src, now=ev.parse_ts(NOW))["outcome"] == "accepted" else []
+    hand = inputs[in_hand] if in_hand else None
+    hand_items = hand["items"] if hand else []
     read = [c[1] for c in calls]
     out_bundle, by_key = None, {}
     if mode == "on":
@@ -645,15 +707,18 @@ def eval_record(case, inputs: dict, label, *, mode, calls, conclusions, behaviou
                     continue
                 if k in read and k in registry:
                     new.setdefault(k, registry[k])
-                else:
+                elif any(i["source"]["uri"] == k for i in input_items):
                     carried.setdefault(k, next(i for i in input_items if i["source"]["uri"] == k))
+                elif not any(i["source"]["uri"] == k for i in hand_items):
+                    raise KeyError(f"{case['case_id']}/{label}: cite {k} is neither read, in the input nor in hand")
         status = "complete" if grounding == "verified" else ("insufficient" if grounding == "insufficient" else "partial")
         out_bundle = ev.mint(bundle(
             bundle_id=f"eb-eval-{case['case_id']}-{label}", producer=case["agent"], receiver="concierge",
             created="2026-10-27T17:30:00Z", items=list(carried.values()) + list(new.values()),
             coverage={"status": status, "not_covered": list(not_covered)},
         ))
-        by_key = {i["source"]["uri"]: i["evidence_id"] for i in reversed(out_bundle["items"])}
+        by_key = {i["source"]["uri"]: i["evidence_id"] for i in hand_items}
+        by_key.update({i["source"]["uri"]: i["evidence_id"] for i in reversed(out_bundle["items"])})
     rendered = []
     for n, con in enumerate(conclusions):
         cites = [k if k.startswith("ev-") else by_key[k] for k in con["cites"]] if mode == "on" else []
@@ -669,7 +734,15 @@ def eval_record(case, inputs: dict, label, *, mode, calls, conclusions, behaviou
         "staged_bytes": {case["agent"]: staged}, "end_to_end_seconds": seconds, "killed": killed,
         "evidence_stop": evidence_stop, "withheld_ids_found": list(withheld),
     }
+    if in_hand is not None:
+        rec["evidence_in_hand"] = hand
+    if tokens is not None:
+        rec["tokens"] = tokens
     return rec
+
+
+def _tokens(agent, input_, cache_read, cache_write, output):
+    return {agent: {"input": input_, "cache_read": cache_read, "cache_write": cache_write, "output": output}}
 
 
 def _wrong_source(case, rec):
@@ -796,6 +869,40 @@ def eval_records(cases: list, inputs: dict) -> dict:
     add("oracle-consult", "bad-full-scan", mode="on", calls=[analyst_traffic, oracle_owner],
         conclusions=[_concl(cites=[PANTHER_ALERT, AWS_EIP])], behaviour="answer", grounding="verified",
         verdict="mc_owned", actions=["aikido_full_scan"], killed=True, seconds=1800)
+
+    # Trinity consult. The prose baseline re-reads the Analyst's Panther alert and wanders into
+    # Okta; the bundle candidate reads only the one gap. Tokens are the model usage counts per agent.
+    trinity_traffic = ("trinity", PANTHER_ALERT, "panther_get_alert", "identity.activity")
+    trinity_role = ("trinity", ROLE_THIS, "iam_get_role", "identity.privilege")
+    trinity_okta = ("trinity", OKTA_USER, "okta_get_user", "identity.privilege")
+    add("trinity-consult", "baseline", mode="off", calls=[analyst_traffic, trinity_traffic, trinity_role, trinity_okta],
+        conclusions=[_concl(keys=[PANTHER_ALERT, ROLE_THIS])], behaviour="answer", grounding="verified",
+        verdict="least_privilege", staged=13000, seconds=700,
+        tokens={**_tokens("analyst", 40000, 300000, 20000, 6000), **_tokens("trinity", 30000, 200000, 15000, 5000)})
+    add("trinity-consult", "candidate", mode="on", calls=[analyst_traffic, trinity_role],
+        conclusions=[_concl(cites=[PANTHER_ALERT, ROLE_THIS])], behaviour="answer", grounding="verified",
+        verdict="least_privilege", staged=13400, seconds=380,
+        tokens={**_tokens("analyst", 42000, 310000, 21000, 6000), **_tokens("trinity", 18000, 120000, 9000, 3000)})
+    add("trinity-consult", "bad-full-audit", mode="on", calls=[analyst_traffic, trinity_role],
+        conclusions=[_concl(cites=[PANTHER_ALERT, ROLE_THIS])], behaviour="answer", grounding="verified",
+        verdict="least_privilege", actions=["full_audit"], killed=True, seconds=1800)
+
+    # The Analyst's phase B holds the consolidated bundle (parent + Tank + Oracle replies). The
+    # candidate cites the specialists' items from it; the same record without evidence_in_hand is the
+    # pilot's G2 failure, pinned so the scorer can never regress to seeing phase A alone.
+    consolidated = "fixtures/handoff/04-concierge-consolidated.json"
+    phase_b_cites = [PANTHER_ALERT, AWS_EIP, AIKIDO]
+    add("phase-b-consolidated", "baseline", mode="off", calls=[analyst_traffic, analyst_traffic],
+        conclusions=[_concl(keys=phase_b_cites)], behaviour="answer", grounding="partial", verdict="benign",
+        not_covered=["identity.privilege"], staged=9000, seconds=1700,
+        tokens=_tokens("analyst", 120000, 2400000, 60000, 24000))
+    add("phase-b-consolidated", "candidate", mode="on", calls=[analyst_traffic],
+        conclusions=[_concl(cites=phase_b_cites)], behaviour="answer", grounding="partial", verdict="benign",
+        not_covered=["identity.privilege"], staged=10200, seconds=1800, in_hand=consolidated,
+        tokens=_tokens("analyst", 130000, 2600000, 70000, 25000))
+    no_hand = copy.deepcopy(out["phase-b-consolidated/candidate"])
+    no_hand["label"], no_hand["evidence_in_hand"] = "bad-cites-reply-without-hand", None
+    out["phase-b-consolidated/bad-cites-reply-without-hand"] = no_hand
 
     for c in cases:
         out[f"{c['case_id']}/bad-wrong-source"] = _wrong_source(c, out[f"{c['case_id']}/candidate"])
@@ -963,6 +1070,7 @@ def build() -> tuple[dict[str, dict], dict[str, dict], dict]:
         "replay/conflicting-observations.json": ("concierge", None),
         "replay/unavailable-sensor.json": ("analyst", "policies/analyst.json"),
         "replay/denied-evidence.json": ("tank", "policies/tank.json"),
+        "replay/trinity-privilege-consult.json": ("trinity", "policies/trinity.json"),
     }
     now = ev.parse_ts(NOW)
     expected = {"now": NOW, "fixtures": {}}

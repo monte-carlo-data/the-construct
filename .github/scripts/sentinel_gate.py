@@ -165,11 +165,15 @@ def check_vulns(sbom: Path, threshold: int) -> tuple[str, str, list[dict]]:
 # ---------------------------------------------------------------------------
 
 def render_verdict(results: list[tuple[str, str, str]], criticals: list[dict],
-                   mode: str, threshold: int, repo: str | None, run_url: str | None) -> str:
+                   mode: str, threshold: int, repo: str | None, run_url: str | None,
+                   break_glass_by: str | None = None) -> str:
     """results: list of (check_name, status, detail). Returns the PR-comment markdown."""
     any_fail = any(status in (FAIL, ERROR) for _n, status, _d in results)
     if not any_fail:
         headline = "✅ **PASS** — secure-build gate is green."
+    elif mode == "block" and break_glass_by:
+        headline = (f"⚠️ **FAIL (break-glass)** — gate failed; the blocked verdict was overridden "
+                    f"for this PR by @{break_glass_by}. Review within 5 business days.")
     elif mode == "block":
         headline = "🛑 **BLOCKED** — secure-build gate failed (this build is blocked)."
     else:
@@ -201,10 +205,40 @@ def render_verdict(results: list[tuple[str, str, str]], criticals: list[dict],
         meta.append(f"repo `{repo}`")
     meta.append(f"mode `{mode}`")
     meta.append(f"CRITICAL threshold `{threshold}`")
+    if break_glass_by and any_fail and mode == "block":
+        meta.append(f"break-glass by @{break_glass_by}")
     if run_url:
         meta.append(f"[CI run]({run_url})")
     lines.append("_" + " · ".join(meta) + " · Sentinel_")
     return "\n".join(lines)
+
+
+ANNOTATION_TITLE = "Sentinel verdict"
+
+
+def verdict_annotation(results: list[tuple[str, str, str]], mode: str, threshold: int,
+                       repo: str | None, break_glass_by: str | None, n_crit: int) -> str:
+    """One machine-readable workflow-command line per run.
+
+    GitHub turns `::level title=...::message` on stdout into a check-run annotation
+    that the API exposes (GET /repos/{o}/{r}/check-runs/{id}/annotations), which lets
+    a monitor read the gate's state without parsing job logs or PR comments. The
+    level is about *observability*, not enforcement: an ERROR row is `error` even
+    in warn mode (the engine still exits 0 there), because a gate that could not
+    evaluate is the outage this annotation exists to surface.
+    The message is `key=value` pairs, space-separated, no free text.
+    """
+    n_err = sum(1 for _n, s, _d in results if s == ERROR)
+    n_fail = sum(1 for _n, s, _d in results if s == FAIL)
+    verdict = "pass" if not (n_err or n_fail) else "fail"
+    level = "error" if n_err else ("warning" if n_fail else "notice")
+    fields = {
+        "mode": mode, "verdict": verdict, "errors": n_err, "fails": n_fail,
+        "criticals": n_crit, "threshold": threshold,
+        "break_glass": break_glass_by or "none", "repo": repo or "unknown",
+    }
+    message = " ".join(f"{k}={v}" for k, v in fields.items())
+    return f"::{level} title={ANNOTATION_TITLE}::{message}"
 
 
 # ---------------------------------------------------------------------------
@@ -221,7 +255,13 @@ def main() -> int:
     p.add_argument("--repo", default=None, help="owner/name, for the verdict footer")
     p.add_argument("--run-url", default=None, help="CI run URL, for the verdict footer")
     p.add_argument("--out", type=Path, default=None, help="Also write the verdict markdown here")
+    p.add_argument("--break-glass-by", default=None, metavar="LOGIN",
+                   help="GitHub login of an authorised user who applied the break-glass label. "
+                        "In block mode a failed gate then exits 0 for this run and "
+                        "the verdict records the override. The workflow sets this only after "
+                        "verifying the actor; never pass it by hand.")
     args = p.parse_args()
+    break_glass_by = (args.break_glass_by or "").strip() or None
 
     # Check 1 — present (and parse once for downstream context).
     s_present, d_present, _doc = check_present(args.sbom)
@@ -240,13 +280,21 @@ def main() -> int:
         results.append((f"CRITICAL ≤ {args.critical_threshold}", ERROR, "skipped — no usable SBOM."))
 
     verdict = render_verdict(results, criticals, args.mode, args.critical_threshold,
-                             args.repo, args.run_url)
+                             args.repo, args.run_url, break_glass_by)
     print(verdict)
     if args.out:
         args.out.write_text(verdict + "\n", encoding="utf-8")
 
     failed = any(status in (FAIL, ERROR) for _n, status, _d in results)
+    print(verdict_annotation(results, args.mode, args.critical_threshold, args.repo,
+                             break_glass_by, len(criticals)))
     if failed and args.mode == "block":
+        if break_glass_by:
+            # Audited override: the verdict above records who, the workflow annotates the
+            # run, and the label on the PR is the durable record.
+            print(f"::warning title=Sentinel break-glass::@{break_glass_by} overrode a BLOCKED "
+                  f"verdict on {args.repo or 'this repo'}; review within 5 business days.")
+            return 0
         return 1
     return 0
 

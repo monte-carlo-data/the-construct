@@ -244,6 +244,7 @@ A DNS hit is NOT an org app if ALL of the following are true:
 
 Launch research threads concurrently using the Agent tool. Always run 2a, 2b, and 2c.
 If the incident involves a hosting platform, also run 2d in the same parallel gather.
+If the incident is a vendor's, also run 2i (the vendor's notice to your org) in the same gather.
 
 ### 2a — Slack signal search
 
@@ -327,7 +328,7 @@ Each system is a separate subagent so they run in true parallel and don't pollut
 | Okta | Auth events, app grants, suspicious logins, new OAuth app installs | `mcp__okta__get_logs` |
 | GitHub | Repo access, token creation, webhook changes, org membership changes | GitHub REST audit log API |
 | Wiz | New findings, exposed resources, policy violations during incident window | `mcp__wiz__*` |
-| Aikido | New vulns surfaced, dependency changes, secret detections | `mcp__aikido__*` |
+| Aikido | New vulns surfaced, dependency changes, secret detections | `mcp__aikido__*` when the session has it. A headless runtime that holds no Aikido credential consults `tank` through the Concierge, or states the axis as not assessed |
 | Socket (sandbox-org repos only) | Is a package named in the incident known malware or a typosquat? Malware source for your sandbox org; every other org stays on Aikido | `python3 .github/scripts/socket_threat_feed.py lookup --repo your-sandbox-org/<repo> --purl <purl>` (exit 3 = INCOMPLETE, never "clean"; exit 4 = repo out of scope, use Aikido) |
 | AWS CloudTrail | IAM changes, unusual API calls, new role assumptions | AWS CLI / CloudTrail API |
 
@@ -356,6 +357,13 @@ work runs in parallel and stays out of the main context:
 > for matching events (time-bounded). (3) Run AI triage on the most relevant alert as a first pass.
 > Return the structured telemetry summary + a verdict on whether the logs show active behavior. Do
 > NOT mutate any alert state."*
+
+**Self-signup and automated pentest tooling.** When the incident is an outside party creating
+product accounts with a script and probing the API, follow your self-signup abuse runbook if you
+have one. It should name who contains (usually the team that owns sign-up), the read-only status
+check, and what the source does after sign-up is closed. Three things hold either way: requests for
+products you do not run are blind guesses and need no follow-up, a tool name in a public write-up
+is not attribution, and closing production does not close dev.
 
 Fold the result into the timeline and IOC table in Step 3 — **replace inferred events with logged
 ones** wherever Panther has the real record (a logged `firstEventOccurredAt` beats a guessed time;
@@ -429,6 +437,127 @@ what was actually touched). Record, per Bedrock result:
 revoke a grant) is surfaced as a recommended action for the on-call to approve. In **tabletop mode**
 this thread does not make live Bedrock calls.
 
+### 2i — Vendor notification check (run for every vendor incident)
+
+When the incident is a vendor's (a breach at a tool or subprocessor your org uses), the vendor's
+own notice to your org is the single most decisive fact: it names whether your data, users, or keys
+were in scope. It does not arrive in an intel inbox. It goes to the addresses on the vendor account,
+which are usually `security@`, `legal@`, and the admin who signed up, and it can be **spam-labelled
+on delivery** and sit unread. Check both of these, read-only:
+
+- **The shared security mailbox archive.** Search it for `<vendor>` and for
+  `"Notice of Data Security Incident"` (for a Google Group:
+  `https://groups.google.com/a/<your-domain>/g/security/search?q=<vendor>`). The archive shows the
+  real sender and the full body; open the thread and read it rather than trusting the subject.
+- **The SIEM's mail-activity feed** (in Panther, `gsuite_activityevent`, app `gmail`) for `legal@`
+  and the account admins over the incident window: subject and `link_domain` only. **It has no
+  sender field**, so a subject hit is a lead to confirm in the archive, never an attribution on its
+  own. One vendor's notice is easily mistaken for another's this way.
+
+Record: sender, date, recipients, what the vendor says is and is not in scope, and whether it names
+your users or credentials. A notice from a *different* vendor found here is its own ticket the same
+day. "No notice found" is a real answer only after both places were checked; a search failure is
+reported as a failure.
+
+**Then turn the notice into a yes or no.** A vendor's general notice rarely says whether *this*
+customer was in the affected set, and "probably" is not an answer the on-call can act on. Before
+reporting, run these four checks. Each is read-only.
+
+1. **How many versions of the notice exist?** Compare your org's copy with what other customers
+   posted (Hacker News, the vendor's community forum, press that quotes the email). If every
+   customer got the same text, the wording carries no information about your org and must not be
+   read as "not affected". If a second version exists, say which one your org received and who else
+   in the org got which.
+2. **Test the vendor's own claims against your mail.** When the vendor says a named population "has
+   been notified" (users with a pending invitation, admins of affected tenants, holders of exposed
+   keys), list your org's members of that population and check each mailbox for that notice.
+   Identify the vendor's mail by Message-ID domain and link domains, not by subject alone, and
+   confirm each mailbox is receiving mail at all, so that "nothing received" means something.
+   Nobody in the population notified is evidence that your records of that kind were not in the
+   copied data; it holds only as far as the vendor's statement does, so quote the statement.
+3. **Read the vendor-side state, don't infer it.** Your logs show what happened through your
+   integrations; the vendor's own record is the authority on tokens, invitations, sessions and keys
+   that are still live. Ask the on-call to run the vendor's admin CLI or console read when one
+   exists (a user list that shows pending invitations and open recoveries, for example) and paste
+   the output. A list inferred from logs is a lead: it can undercount what the vendor's list holds.
+4. **Find out whether exposed tokens or links expire.** Read the vendor's documentation. A token
+   that never expires stays an open item until it is revoked, however old it is.
+
+Record the result of each check in the investigation doc with its source.
+
+### 2j — The vendor's own incident report (run when the vendor says your org was impacted)
+
+A notice that names your org as impacted usually comes with a report in the vendor's admin console:
+the requests made against your tenant, the credentials exposed, and a copy of the data returned.
+That report is the only source for scope. Your sensors show what happened on your side, not what
+left the vendor; the whole event can be invisible to the SIEM, the SaaS sensor and the cloud logs.
+
+1. **Find who can open it before investigating around it.** Vendor notices go to the vendor
+   account's owners, not to `security@`. List the holders of the vendor's admin role (the identity
+   provider group for the app, and the recipients of the vendor's mail in the SIEM by Message-ID
+   domain). If nobody on Security holds the role, ask the on-call to raise an IT request the same
+   hour, and ask for the files by secure file share. Say so in the request: a report file can hold
+   customers' personal data and must not be attached to a ticket or posted in Slack.
+2. **Read the report by counting, not by printing.** Work on the files in a private scratch
+   directory. Report requests, projects, dates, record counts, field names and email domains. Never
+   put a person's name, an email address or a customer company name in the investigation doc, a
+   Linear ticket, a finding or a Slack draft.
+3. **Check whether each returned field means what it says.** A location shared by most records is a
+   server's (a well-known data-center city, for example). A last-seen date shared by many records
+   is a bulk update. Say so next to the field; do not let a count of "locations exposed" stand.
+4. **Check whether the copy is the original.** Vendors often rebuild the returned data after the
+   fact. Compare the response size the vendor logged at the time with the size of the rebuilt file,
+   and report the gap as an unknown.
+5. **Classify the affected people.** For each company in the data: current customer, lapsed, or not
+   a customer, from the customer list the on-call names. A list of current accounts cannot tell a
+   former customer from a prospect; say which ones are undetermined and who can answer.
+6. **Keep one copy of record.** Names, emails and companies go in one restricted sheet in a
+   restricted incident folder, which the on-call creates or approves. The investigation doc links
+   to it and carries counts only.
+7. **Hash the files on receipt.** Record the SHA-256 of each file the vendor provided, as received,
+   on the ticket before opening them.
+8. **Ask the vendor what the report leaves open.** The on-call sends the questions; John Wick drafts
+   them. **Ask only what the vendor did and is doing.** Never ask the vendor whether something is
+   your org's responsibility, and never state your org's obligations, intentions or decisions in a
+   vendor email. The vendor's reply becomes evidence: "that is your responsibility" in writing
+   limits what Legal can decide later. **Legal reads the draft before it is sent.** The standing
+   list:
+   - Is the vendor notifying the individuals affected? Is it notifying any regulator?
+   - Is the flaw fully closed, has there been any activity against our tenant since containment,
+     which component was affected, and is there a CVE?
+   - Is the request list complete for our whole organization and the whole incident window?
+   - For each exposed credential: what the vendor's status label means, whether it was used, and
+     how it was obtained.
+   - If the data was rebuilt: what explains any size difference, and which records and fields were
+     in the original response.
+   - Were any other tokens, secrets or service accounts of ours accessed?
+   - Source addresses and user agents, so we can check our own logs.
+
+### 2k — The policy test (run before asking anyone for a decision)
+
+Leadership will ask "what are the criteria for an incident?" Answer it in the first summary, not the
+second.
+
+- **Read your current Incident Response Policy** from where it is published (a working copy can be
+  versions behind). Quote its definitions of *security event* and *security incident* word for word.
+- **Say which test the case meets.** A typical policy defines a security incident as an event that
+  results in loss or damage to the confidentiality, availability, integrity or privacy of
+  company-controlled data, systems or networks. Data your org placed with a vendor is
+  company-controlled data. State the fact that meets the definition, or state that none does yet.
+- **Propose a severity in the policy's own words** and say why the next level up does not apply.
+- **Do not frame "declare or not" as the decision** unless the policy has a declaration vote. Most
+  policies define and classify; the decisions they reserve are breach reporting and external
+  communication. Name the people the policy gives those to and stop: no recommendation on whether
+  to notify.
+- **State the clocks in the same summary.** Take them from the policy or its incident report
+  template: typically a notification deadline that runs from a confirmed personal-data breach, and
+  a shorter one for telling the executive team. Give each candidate start time (the vendor's notice
+  reaching your org, and the moment your org confirmed personal data from the vendor's report) and
+  the deadline each produces. Which one applies is Legal's call.
+- **Answer Legal's two standing questions before they are asked**: will the vendor notify the
+  individuals affected, and is there any further risk of unauthorized access. "We don't know, and
+  here is who we have asked" is an answer.
+
 ---
 
 ## Step 3 — Write to investigation doc (do this continuously, not at the end)
@@ -456,6 +585,12 @@ After each research pass, print a brief in-progress summary to the terminal:
 
 Incident: <title>
 Pass completed: <timestamp>
+
+## Are we affected?
+<One line per class of data or access the vendor says was taken. Each line is exactly one of:
+ YES (evidence) | NO (evidence) | ONLY THE VENDOR CAN SAY (what was asked, and of whom).
+ Never "probably", "likely" or "limited". For a class only the vendor can answer, add the
+ working assumption the team will act on until the vendor replies, and what it costs to assume it.>
 
 ## What's confirmed
 <Bullet list — facts with source attribution>
@@ -497,7 +632,8 @@ Ensure `investigations/<incident-slug>.md` is complete and includes:
 - All IOCs found
 - Audit log findings per system
 - Platform app inventory (if applicable)
-- Assessment of org exposure
+- Assessment of org exposure: the "Are we affected?" table from Step 4, one row per class of data
+  or access, each answered YES, NO or ONLY THE VENDOR CAN SAY, with the evidence
 - Recommended next steps
 - Open questions that remain unanswered
 
@@ -512,6 +648,67 @@ Create or update the incident ticket using `mcp__linear__save_issue`:
 - **Description**: Link to investigation doc + summary of key findings
 
 Show the draft to the on-call before creating. After creation, print the ticket URL.
+
+### When leadership confirms an incident
+
+**A named person confirms the incident first.** Nothing in this section starts until a person with
+the authority to do so under your policy (the security lead, or their named backup) has said the
+case is an incident. John Wick does not declare an incident and does not start any of these steps
+on its own. The incident process never starts from a news item, a briefing, an intel ticket or a
+vendor notice. Those lead to an investigation and the policy test in 2k; the person decides.
+
+These are steps for the on-call or the Incident Commander; John Wick prepares the text and records
+the result.
+
+1. **The incident is declared in your incident management tool** with a title, a severity and a
+   commander. The tool assigns the incident number and usually creates a chat channel. Assume that
+   channel is **public**: the title and everything posted there must be free of customer names and
+   personal data; the restricted sheet holds those.
+2. **The commander brings in the people** the policy names: executive leadership, then IT. Legal is
+   brought in when personal data or external communication is in question.
+3. **The first three posts**: a TL;DR, "where we are" and "what's next". Then a daily update until
+   resolved.
+   Add the write-up as a bookmark on the channel, and pin one message that lists the links to the
+   write-up, the restricted sheet and the incident report. All three stay access-restricted.
+4. **Record it**: set the investigation doc's Status to `Active`, write the incident number, who
+   confirmed the incident and when on the **Declared?** line, and open your incident report
+   template.
+5. **Close it the same way**: the commander calls it resolved in the channel, marks it resolved in
+   the tool, writes a post-incident review, and marks it completed when the review is done.
+
+**Settle three things on the day of declaration.**
+
+- **Who can change the incident in the tool.** Declaring and changing status can need different
+  roles: a chat shortcut may let anyone declare, while a read-only role is refused when it tries to
+  update. Name a person whose role can edit incidents before the incident is resolved, and ask them
+  in the channel to set the status.
+- **Where Legal will write its position.** Agree one place: a document in the restricted incident
+  folder. Do not let it be a page that an automated deploy rewrites from a repo file, where text a
+  person types is lost on the next merge. If Legal has already written on such a page, copy the
+  text word for word into the restricted folder before any change to the source file is merged.
+- **What the daily check reads.** Run it through the sensors (`panther` for logs and mail), not
+  with direct queries. Each day check: the vendor's reply thread, including the Spam folder,
+  because a vendor's support tool can send from another domain and be flagged as spam; the
+  incident channel and its threads; the write-up page and the incident report for edits and
+  comments from Legal or leadership; the vendor's trust page; and the vendor's published
+  indicators against all logs since the last check. Draft a daily post only when something changed
+  or the commander asks for one.
+
+**When the vendor names the cause.** Do two checks the same day and record both on the ticket.
+Sweep the vendor's published indicators (addresses and domains) across all log types, and compare
+them with the indicators recorded for other open cases; a shared indicator is worth a line, and a
+shared disposable mail domain is not proof of one actor. Then check whether your org runs the same
+flaw: the pinned version in each repo, the open findings in Aikido and Wiz, and whether any code
+meets the condition that makes the flaw reachable. Open no new tickets when findings already exist.
+
+**Vendor documents marked TLP:RED** are hashed on receipt and kept in the restricted folder. Their
+contents do not go into the investigation doc, a ticket, a finding or Slack; cite the file by hash
+and take facts from the vendor's email instead.
+
+**Before calling it resolved**, the incident report has: Legal's determination and where its text
+is kept, the containment and remediation checks, a drafted post-incident review (lessons learned,
+follow-up actions, proposed final severity), and what the vendor still owes. The commander signs
+off; John Wick does not write the sign-off or the "closed by" line.
 
 ### Slack
 

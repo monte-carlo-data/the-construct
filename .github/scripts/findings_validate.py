@@ -12,8 +12,9 @@ What it checks, per live finding (`findings/*.md`, excluding the doc files and t
      SCHEMA "1:1 JSON-serializable"; the classic trap is an unquoted ISO-8601 `timestamp`
      that becomes a Python datetime).
   2. Every REQUIRED field is present.
-  3. Every enum is in vocab: `severity`, `status`, `domain`, `agent`, and every
-     `suggested_next` slug.
+  3. Every enum is in vocab: `severity`, `status`, `domain`, `agent`, every
+     `suggested_next` slug, and every evidence item's optional `kind` (the vocabulary
+     is the SCHEMA's "Evidence kinds" table).
   4. `agent` is in the SCHEMA roster; every `suggested_next` slug is in the
      **matrix-target allow-set** (a slug on the roster but not a route target is
      OFF-MATRIX — the Zero-Trust poisoning signal).
@@ -94,6 +95,15 @@ def parse_domains(schema_text: str) -> set[str]:
     return set(m.strip() for m in re.findall(r"`(\d+ — [^`]+)`", section))
 
 
+def parse_evidence_kinds(schema_text: str) -> set[str]:
+    """The evidence `kind` vocabulary = the first-column code-spans of the Evidence kinds table.
+    Parsed from the doc so the enum has one home."""
+    if "### Evidence kinds" not in schema_text:
+        return set()
+    section = schema_text.split("### Evidence kinds")[1].split("\n---\n")[0]
+    return set(re.findall(r"^\| `([a-z-]+)` \|", section, re.M))
+
+
 def parse_allow_set(protocol_text: str) -> set[str]:
     """The matrix-target allow-set = the fenced 12-slug block under 'The matrix-target allow-set'."""
     block = protocol_text.split("The matrix-target allow-set")[1].split("```text")[1].split("```")[0]
@@ -128,9 +138,26 @@ def load_frontmatter(path: Path):
 
 
 def validate_finding(path: Path, data: dict, roster: set, domains: set,
-                     allow_set: set, seen_ids: dict) -> list[str]:
-    """Return a list of error strings for one finding (empty = valid)."""
+                     allow_set: set, seen_ids: dict, kinds: set | None = None) -> list[str]:
+    """Return a list of error strings for one finding (empty = valid).
+
+    `kinds` is the evidence-kind vocabulary; when given, every evidence item that carries a
+    `kind` must use one of them. Items without `kind` are fine: it is optional.
+    """
     errs = []
+
+    # Evidence items: a list of mappings; `kind`, when present, is in vocab.
+    ev = data.get("evidence")
+    if ev is not None:
+        if not isinstance(ev, list):
+            errs.append(f"evidence must be a list, got {type(ev).__name__}")
+        else:
+            for i, item in enumerate(ev):
+                if not isinstance(item, dict):
+                    errs.append(f"evidence[{i}] must be a mapping, got {type(item).__name__}")
+                    continue
+                if kinds is not None and "kind" in item and item["kind"] not in kinds:
+                    errs.append(f"evidence[{i}].kind {item['kind']!r} not in vocab {sorted(kinds)}")
 
     # 1. JSON round-trip (catches unquoted-datetime and other YAML-only constructs).
     try:
@@ -236,9 +263,10 @@ def run(strict: bool = False) -> int:
     roster = parse_roster(schema_text)
     domains = parse_domains(schema_text)
     allow_set = parse_allow_set(protocol_text)
+    kinds = parse_evidence_kinds(schema_text)
 
     print(f"roster={len(roster)} slugs · allow-set={len(allow_set)} route targets · "
-          f"domains={len(domains)}")
+          f"domains={len(domains)} · evidence kinds={len(kinds)}")
 
     errors = 0
 
@@ -258,7 +286,7 @@ def run(strict: bool = False) -> int:
             if strict:
                 errors += 1
             continue
-        errs = validate_finding(path, data, roster, domains, allow_set, seen_ids)
+        errs = validate_finding(path, data, roster, domains, allow_set, seen_ids, kinds=kinds)
         if errs:
             for e in errs:
                 print(f"INVALID   {path.name}: {e}")

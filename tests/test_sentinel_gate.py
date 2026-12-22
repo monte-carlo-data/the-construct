@@ -107,7 +107,26 @@ def main() -> int:
             # Grype IS installed here — the 5 fake packages have no real CVEs, so PASS.
             check("with Grype present, clean SBOM passes (exit 0)", rc == 0, f"rc={rc}")
 
-        # 6. Grype must NOT be invoked with -q: -q silences the diagnostic log
+        # 6. Every run emits one machine-readable verdict annotation, and an ERROR row is
+        #    `error` level even in warn mode, where the exit code is 0.
+        rc, out = run_gate(tmpd / "nope.cdx.json", "warn")
+        ann = [ln for ln in out.splitlines() if "title=Sentinel verdict::" in ln]
+        check("verdict annotation emitted exactly once", len(ann) == 1, f"{len(ann)} lines")
+        line = ann[0] if ann else ""
+        check("missing SBOM in warn mode annotates at error level (observability, not enforcement)",
+              line.startswith("::error ") and rc == 0, line)
+        check("annotation carries mode/verdict/errors/fails as key=value",
+              "mode=warn" in line and "verdict=fail" in line and "errors=2" in line
+              and "fails=1" in line, line)
+        _rc, out_good = run_gate(good, "warn")
+        line_good = next((ln for ln in out_good.splitlines() if "title=Sentinel verdict::" in ln), "")
+        if "Grype binary not on PATH" in out_good:
+            check("Grype-absent annotates at error level in warn mode", line_good.startswith("::error "), line_good)
+        else:
+            check("clean SBOM annotates at notice level with verdict=pass",
+                  line_good.startswith("::notice ") and "verdict=pass" in line_good, line_good)
+
+        # 7. Grype must NOT be invoked with -q: -q silences the diagnostic log
         #    lines (DB-load / schema-migration errors) that the ERROR branch
         #    surfaces via proc.stderr. Without this the failure mode is an
         #    empty "Grype exited 1:" message. Source-level guard.

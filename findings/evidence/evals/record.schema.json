@@ -37,6 +37,23 @@
       }
     },
     "bundle": {"type": ["object", "null"], "description": "The run's outbound evidence bundle (findings/evidence/schema.json); required when mode=on."},
+    "evidence_in_hand": {"type": ["object", "null"], "description": "The consolidated bundle the receiver held when it concluded (the Concierge fan-out row's parent_evidence merged with each child's evidence), validated for the case's receiver and policy and scored as evidence in hand beside the case input. Null or absent when the run held nothing beyond the case input."},
+    "tokens": {
+      "type": "object",
+      "minProperties": 1,
+      "description": "agent -> token usage for its runs on the route, from the RunInputTokens / RunCacheReadTokens / RunCacheWriteTokens / RunOutputTokens EMF lines. Scored as cost-weighted tokens: input + 0.1 cache_read + 1.25 cache_write + 5 output.",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["input", "cache_read", "cache_write", "output"],
+        "properties": {
+          "input": {"type": "integer", "minimum": 0},
+          "cache_read": {"type": "integer", "minimum": 0},
+          "cache_write": {"type": "integer", "minimum": 0},
+          "output": {"type": "integer", "minimum": 0}
+        }
+      }
+    },
     "conclusions": {
       "type": "array",
       "items": {

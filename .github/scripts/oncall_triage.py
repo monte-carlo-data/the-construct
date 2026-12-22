@@ -20,6 +20,15 @@ The verdict maps to a finding (`findings/` SCHEMA, domain 7 — Security Operati
   - incident        → suggested_next [john-wick],  status escalated  (HANDOFF row 1 — never auto-run)
   - inconclusive    → suggested_next [],           status escalated  (human decides)
 
+Four health-dashboard page shapes have their own rule: a latched vendor alarm (end-to-end
+passing, last failure >= 1h old → clear the alarm), a self-clearing flag (end-to-end passing,
+>= 3 open/close cycles in 24h → leave the alarm alone, fix the probe), a saturated queue
+consumer (every slot busy, 0 failed, 0 DLQ, work completing → let it drain) and failed
+Spacelift stacks (stacks that never applied failed their first run → fix the run error and
+re-trigger; stack count is never an outage). All are false positives in on-call's sense
+(nobody should be woken), never auto-actionable, and only fire when every input they need
+is present.
+
 Run:  python3 .github/scripts/oncall_triage.py --alert <alert.json>
       python3 .github/scripts/oncall_triage.py --alert <alert.json> --json-out verdict.json
 Stdlib only. Exit 0 on a produced verdict, 2 on bad input.
@@ -45,6 +54,22 @@ from datetime import datetime, timezone
 # One day is already well past any real outage that would not have been resolved or
 # escalated by other means.
 STALE_CRITICAL_HOURS = 24.0
+
+# A status flag that stays red after the failure behind it stopped is "latched" — a vendor-side
+# alarm that never self-clears (a SIEM log-source alarm re-opened by one reprocessed old object
+# while every log type is landing is the canonical case). When the end-to-end signal passes AND
+# the last underlying failure is at least this old, the page is a latched alarm: the action is
+# to clear the alarm, never to reconfigure the source. One hour is two 30-minute probe cycles —
+# long enough that a live failure would have produced a fresh row, short enough to catch it on
+# the first on-call run.
+LATCHED_ALARM_HOURS = 1.0
+
+# A flag that keeps clearing itself is the opposite of latched: there is never an hour-old
+# failure to point at, so the latched rule can't fire and every flip would read `inconclusive`
+# (a pull-based log source whose flag drops on one slow poll and comes back on the next, while
+# every log type keeps landing). With an observed end-to-end pass, this many cycles in 24h is a
+# self-clearing flag, not an outage.
+FLAPPING_CYCLES_24H = 3
 
 # Probe IP ranges/owners that monitoring providers' upstreams routinely tarpit or
 # rate-limit (hosting / VPN / anti-abuse-flagged ASNs). A timeout from one of these against
@@ -95,6 +120,69 @@ class ProbeStatus:
 
 
 @dataclass
+class ConsumerLoad:
+    """Queue-consumer state behind a health-dashboard page about an agent's queue.
+
+    Queue depth alone reads the same for a consumer that is saturated by a burst and one that
+    is stuck. These are the fields that tell them apart: the queue's `backlog` / `in_flight` /
+    `dlq`, the `errors` count, `capacity` = running tasks x per-task concurrency from the
+    agent's deployment config, and the observed completion rate from the agent's logs. Any
+    field the caller cannot fill stays None and the core stays conservative.
+
+    `in_flight` is summed over every queue the consumer leases from. A two-phase agent that
+    runs its second phase off a `<agent>-<env>-response` queue on the same worker pool is
+    undercounted by the request queue alone: it reads idle slots against a full pool.
+    """
+    backlog: int | None = None                   # messages visible in the request queue
+    in_flight: int | None = None                 # leased from the request + answers queues
+    capacity: int | None = None                  # running tasks x per-task concurrency
+    errors: int | None = None                    # failed / timed-out requests in the window
+    dlq: int | None = None                       # messages on the dead-letter queue
+    drain_rate_per_hour: float | None = None     # completed requests per hour, observed
+
+    def is_saturated(self) -> bool:
+        return (self.capacity is not None and self.capacity > 0
+                and self.in_flight is not None and self.in_flight >= self.capacity)
+
+    def hours_to_drain(self) -> float | None:
+        if self.backlog is None or not self.drain_rate_per_hour or self.drain_rate_per_hour <= 0:
+            return None
+        return self.backlog / self.drain_rate_per_hour
+
+
+# Run states a stack passes through before anything touches the cloud. A first run that
+# died in one of these changed nothing; a failure in APPLYING (or an unknown phase) may have
+# left partial state behind.
+PRE_APPLY_PHASES = ("queued", "ready", "preparing", "initializing", "planning", "unconfirmed")
+
+
+@dataclass
+class FailedStack:
+    """One stack behind a health-dashboard Failed-stacks page for Spacelift.
+
+    A failed Spacelift stack is a pipeline result, not a reachability probe: the count of
+    failed stacks says nothing about whether anything is down. What matters is whether the
+    stack had ever applied (a stack that never did cannot have regressed; its failure is a
+    rollout error for the change's author) and where the run died. `ever_applied` comes
+    from Spacelift's `lastApplyAt` (null = never) or a prior FINISHED run; `phase` and `note`
+    from the failed run's history. Any field the caller cannot fill stays None and the core
+    stays conservative.
+    """
+    name: str
+    failed_at: str | None = None        # ISO-8601 UTC; when the run failed
+    phase: str | None = None            # run state it failed in: INITIALIZING | PLANNING | APPLYING | ...
+    note: str | None = None             # the run's failure note / first error line
+    ever_applied: bool | None = None    # has this stack ever applied? None = unknown
+    change: str | None = None           # the PR / ticket whose run this was, for the reason
+
+    def pre_apply(self) -> bool | None:
+        """True when the failure happened before anything reached the cloud; None if unknown."""
+        if not self.phase:
+            return None
+        return self.phase.strip().lower() in PRE_APPLY_PHASES
+
+
+@dataclass
 class Alert:
     check_name: str
     check_type: str                 # SMTP | HTTP | ...
@@ -105,6 +193,22 @@ class Alert:
     is_backup_target: bool = False  # e.g. a backup MX alias, not the primary
     provider_status_healthy: bool | None = None  # provider's own status page, if known
     service_health_ok: bool | None = None        # end-to-end check (e.g. mailbox delivery)
+    last_failure_at: str | None = None           # ISO-8601 UTC; newest underlying failure the
+                                                 # red flag reflects (e.g. a classification
+                                                 # failure); None when unknown
+    flap_cycles_24h: int | None = None           # open/close cycles of this key in 24h, from the
+                                                 # ticket's `- Flapping: N open/close cycles` line
+    consumer: ConsumerLoad | None = None         # queue-consumer state for an `agents` page
+    stacks: list[FailedStack] | None = None      # failed stacks for a `spacelift` page
+
+    def hours_since_last_failure(self, now: datetime) -> float | None:
+        """Hours since the newest underlying failure, or None if unknown/unparseable."""
+        if not self.last_failure_at:
+            return None
+        try:
+            return max(0.0, (now - _parse_iso(self.last_failure_at)).total_seconds() / 3600.0)
+        except ValueError:
+            return None
 
 
 # --- Output -------------------------------------------------------------------
@@ -199,6 +303,13 @@ def triage(alert: Alert, now: datetime | None = None) -> Verdict:
         reasons.append("End-to-end service health check is FAILING — user-visible impact.")
         return _incident(alert, reasons, confidence="high")
 
+    # --- Failed Spacelift stacks: pipeline results, not probes. ---
+    # Runs before the consensus check on purpose: the skill may list one "probe" per failed
+    # stack, and five failed first runs must never read as a five-node outage. Only the two
+    # corroborated signals above can make a Failed-stacks page an incident.
+    if alert.stacks:
+        return _failed_stacks(alert, reasons)
+
     # --- Consensus among non-structural probes. ---
     real_fail_n = len(real_failing)
     if real_fail_n >= max(alert.sensitivity, 2) and real_fail_n > len(healthy):
@@ -231,14 +342,207 @@ def triage(alert: Alert, now: datetime | None = None) -> Verdict:
             reasons=reasons,
         )
 
+    # --- Saturated consumer: every slot busy, nothing failing, work completing. ---
+    # A queue-depth page on a healthy consumer is load, not a fault: the backlog clears on
+    # its own and the probe closes the ticket. The rule needs all of: a known capacity with
+    # every slot busy, known-zero failures and DLQ, and evidence of progress (an observed
+    # drain rate or an end-to-end pass). Four hung runs look like four busy slots, so busy
+    # slots alone never qualify. A DLQ message, failed requests, idle slots or a missing
+    # input each leave a reason and fall through to the conservative verdict.
+    if alert.consumer is not None:
+        saturated = _saturated_consumer(alert, reasons)
+        if saturated is not None:
+            return saturated
+
+    # --- Latched alarm: the flag is red, the failure behind it is over, the service works. ---
+    # Only when the end-to-end signal is observed passing AND we know when the underlying
+    # failure last happened; either input missing keeps the conservative verdict below.
+    if alert.service_health_ok is True:
+        gap = alert.hours_since_last_failure(now)
+        flaps = alert.flap_cycles_24h or 0
+        if flaps >= FLAPPING_CYCLES_24H and (gap is None or gap < LATCHED_ALARM_HOURS):
+            # --- Self-clearing flag: it keeps flipping while data lands. ---
+            reasons.append(
+                f"The flag went through {flaps} open/close cycles in 24h (>= "
+                f"{FLAPPING_CYCLES_24H}) while the end-to-end signal passes — a flag that clears "
+                "itself, not an outage. Do not clear the alarm or reconfigure the source; if the "
+                "probe trusts the flag alone, fix the probe in a reviewed PR."
+            )
+            return Verdict(
+                classification="false_positive", confidence="medium", severity="low",
+                suggested_next=[], finding_status="resolved", auto_actionable=False,
+                reasons=reasons,
+            )
+        if gap is None:
+            reasons.append(
+                "End-to-end passing but last_failure_at is unknown — cannot tell a latched "
+                "alarm from a live one; supply the newest underlying failure time."
+            )
+        elif gap >= LATCHED_ALARM_HOURS:
+            reasons.append(
+                f"Last underlying failure at {alert.last_failure_at} is ~{gap:.1f}h old "
+                f"(>= {LATCHED_ALARM_HOURS:.0f}h) while the flag is still red — a latched alarm "
+                "that does not self-clear, not a live failure. Clear the alarm and confirm the "
+                "flag drops; do not reconfigure the source."
+            )
+            return Verdict(
+                classification="false_positive", confidence="high", severity="low",
+                suggested_next=[], finding_status="resolved", auto_actionable=False,
+                reasons=reasons,
+            )
+        else:
+            reasons.append(
+                f"Last underlying failure at {alert.last_failure_at} is only ~{gap * 60:.0f} min "
+                f"old (< {LATCHED_ALARM_HOURS:.0f}h) — the alarm may still be live."
+            )
+
     # --- Neither clearly healthy nor clearly an outage. ---
+    corroboration = ("no corroborating provider/service signal" if alert.service_health_ok is None
+                     else "an end-to-end pass that cannot yet be trusted")
     reasons.append(
         f"Mixed signal: {real_fail_n} non-structural failure(s) vs {len(healthy)} healthy "
-        "with no corroborating provider/service signal — cannot auto-classify."
+        f"with {corroboration} — cannot auto-classify."
     )
     return Verdict(
         classification="inconclusive", confidence="low", severity="medium",
         suggested_next=[], finding_status="escalated", auto_actionable=False,
+        reasons=reasons,
+    )
+
+
+def _saturated_consumer(alert: Alert, reasons: list[str]) -> Verdict | None:
+    """The saturated-consumer rule. Returns the false_positive verdict when the consumer is saturated,
+    clean and demonstrably completing work; otherwise appends why not and returns None."""
+    c = alert.consumer
+    if c.dlq:
+        reasons.append(f"{c.dlq} message(s) on the DLQ — work was dropped; not a load question.")
+        return None
+    if c.errors:
+        reasons.append(
+            f"{c.errors} failed request(s) in the window — a fault may be what slows the drain."
+        )
+        return None
+    if c.errors is None or c.dlq is None:
+        reasons.append("Failed-request or DLQ count unknown — cannot call the consumer clean.")
+        return None
+    if c.backlog is None or c.in_flight is None:
+        missing = " and ".join(n for n, v in (("backlog", c.backlog), ("in-flight", c.in_flight))
+                               if v is None)
+        reasons.append(
+            f"Consumer {missing} count unknown — cannot tell saturated from stuck; supply the "
+            "queue's `backlog` / `in_flight` (SQS ApproximateNumberOfMessages"
+            "Visible / NotVisible)."
+        )
+        return None
+    if c.capacity is None:
+        reasons.append(
+            "Consumer capacity unknown — cannot tell saturated from stuck; supply running tasks "
+            "x per-task concurrency (from the agent's deployment config)."
+        )
+        return None
+    if not c.is_saturated():
+        reasons.append(
+            f"Consumer has idle slots ({c.in_flight}/{c.capacity} busy) while {c.backlog} "
+            "message(s) wait — stuck, not saturated; inspect the consumer, do not scale it. "
+            "If the agent runs two phases (leasing consolidated answers from "
+            "`<agent>-<env>-response`), in_flight must be summed over the request and the "
+            "-response queues; the request queue alone undercounts."
+        )
+        return None
+
+    eta = c.hours_to_drain()
+    if eta is None and alert.service_health_ok is not True:
+        reasons.append(
+            f"All {c.capacity} slots busy but no evidence of progress (no observed drain rate, "
+            "no end-to-end pass) — four hung runs look the same; supply the completion rate."
+        )
+        return None
+
+    drain = (f"drains at ~{c.drain_rate_per_hour:.0f}/h, clear in ~{eta:.1f}h" if eta is not None
+             else "drain rate unknown")
+    reasons.append(
+        f"Consumer saturated, not stuck: {c.in_flight}/{c.capacity} slots busy, 0 failed "
+        f"requests, 0 on the DLQ; backlog {c.backlog} {drain}. Burst-shaped load: let it drain, "
+        "the ticket closes when the probe reads up. Scale desired_count only if the backlog "
+        "still grows after two more probe cycles."
+    )
+    return Verdict(
+        classification="false_positive", confidence="high" if eta is not None else "medium",
+        severity="low", suggested_next=[], finding_status="resolved", auto_actionable=False,
+        reasons=reasons,
+    )
+
+
+def _failed_stacks(alert: Alert, reasons: list[str]) -> Verdict:
+    """The failed-stacks rule. Every failed stack never applied → false_positive (a rollout failure
+    for the change's author to fix and re-trigger). A previously applied stack, or one whose
+    history is unknown, keeps the page inconclusive with the reason naming which. Never an
+    incident, never auto-actionable."""
+    stacks = alert.stacks or []
+    reasons.append(
+        f"{len(stacks)} failed Spacelift stack(s) are pipeline results, not reachability probes: "
+        "stack count never makes an outage; only a failing end-to-end signal or the vendor's "
+        "status page does."
+    )
+    unknown = [s for s in stacks if s.ever_applied is None]
+    applied = [s for s in stacks if s.ever_applied is True]
+    never = [s for s in stacks if s.ever_applied is False]
+
+    def _describe(group: list[FailedStack]) -> str:
+        """One line per distinct (phase, note, change): five stacks that died the same way
+        read as one sentence, not five."""
+        bits = [", ".join(s.name for s in group)]
+        s = group[0]
+        if s.phase:
+            bits.append(f"failed in {s.phase}")
+        if s.note:
+            bits.append(s.note)
+        if s.change:
+            bits.append(f"from {s.change}")
+        return " — ".join(bits)
+
+    def _grouped(items: list[FailedStack]) -> str:
+        groups: dict[tuple, list[FailedStack]] = {}
+        for s in items:
+            groups.setdefault((s.phase, s.note, s.change), []).append(s)
+        return "; ".join(_describe(g) for g in groups.values())
+
+    if unknown:
+        reasons.append(
+            "Deploy history unknown for " + ", ".join(s.name for s in unknown)
+            + " — supply ever_applied (Spacelift lastApplyAt, or a prior FINISHED run) to tell a "
+            "first-run rollout failure from a regression."
+        )
+    if applied:
+        reasons.append(
+            "Previously applied stack(s) failed — a candidate regression a human reads the run "
+            "for, not an outage signal on its own: " + _grouped(applied)
+            + ". A failed apply may have left partial state."
+        )
+    if unknown or applied:
+        return Verdict(
+            classification="inconclusive", confidence="low", severity="medium",
+            suggested_next=[], finding_status="escalated", auto_actionable=False,
+            reasons=reasons,
+        )
+
+    pre_apply = [s.pre_apply() for s in never]
+    clean = all(p is True for p in pre_apply)
+    changes = sorted({s.change for s in never if s.change})
+    reasons.append(
+        f"All {len(never)} failed stack(s) never applied: first-run rollout failure"
+        + (f" of {', '.join(changes)}" if changes else "")
+        + ", nothing deployed regressed. " + _grouped(never)
+        + ". Fix the run error and re-trigger; the ticket closes when the probe reads up."
+    )
+    if not clean:
+        reasons.append(
+            "A first run that reached APPLYING (or an unknown phase) may have left partial "
+            "state: read the run before re-triggering."
+        )
+    return Verdict(
+        classification="false_positive", confidence="high" if clean else "medium",
+        severity="low", suggested_next=[], finding_status="resolved", auto_actionable=False,
         reasons=reasons,
     )
 
@@ -258,8 +562,18 @@ def _incident(alert: Alert, reasons: list[str], confidence: str) -> Verdict:
 def alert_from_dict(d: dict) -> Alert:
     probes = [ProbeStatus(**{k: p.get(k) for k in ProbeStatus.__dataclass_fields__ if k in p})
               for p in d.get("probes", [])]
-    fields = {k: d[k] for k in Alert.__dataclass_fields__ if k in d and k != "probes"}
-    return Alert(probes=probes, **fields)
+    consumer = None
+    if isinstance(d.get("consumer"), dict):
+        c = d["consumer"]
+        consumer = ConsumerLoad(
+            **{k: c.get(k) for k in ConsumerLoad.__dataclass_fields__ if k in c})
+    stacks = None
+    if isinstance(d.get("stacks"), list):
+        stacks = [FailedStack(**{k: s.get(k) for k in FailedStack.__dataclass_fields__ if k in s})
+                  for s in d["stacks"] if isinstance(s, dict)]
+    nested = ("probes", "consumer", "stacks")
+    fields = {k: d[k] for k in Alert.__dataclass_fields__ if k in d and k not in nested}
+    return Alert(probes=probes, consumer=consumer, stacks=stacks, **fields)
 
 
 def main(argv: list[str] | None = None) -> int:

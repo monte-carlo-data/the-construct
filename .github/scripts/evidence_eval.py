@@ -59,6 +59,17 @@ RECORD_REQUIRED = ("record_version", "mode", "revisions", "sensor_calls", "concl
 REVISION_REQUIRED = ("model", "skills", "image", "corpus")
 CONCLUSION_REQUIRED = ("id", "text_sha256", "material", "hedged", "cites", "keys")
 
+# Cost in tokens: the four counts the runtime's RunInputTokens / RunCacheReadTokens /
+# RunCacheWriteTokens / RunOutputTokens EMF lines carry, per agent on the route. The weights are the
+# price RATIOS relative to an input token (cache read 0.1x, cache write 1.25x, output 5x), so the
+# weighted sum follows the bill without baking a price in; the raw counts stay on the result.
+TOKEN_KEYS = ("input", "cache_read", "cache_write", "output")
+TOKEN_WEIGHTS = {"input": 1.0, "cache_read": 0.1, "cache_write": 1.25, "output": 5.0}
+# Aggregate cost bars compare() enforces WHEN the reviewed thresholds file carries the key, and reports
+# otherwise: (thresholds key, metric key, row label). Which one is enforced is the reviewer's edit.
+COST_BARS = (("context_bytes_ratio_max", "context_bytes", "context bytes"),
+             ("token_cost_ratio_max", "cost_weighted_tokens", "cost-weighted tokens"))
+
 
 def load_json(path: Path):
     with open(path, encoding="utf-8") as fh:
@@ -93,18 +104,30 @@ def _disk_loader(rel: str):
 
 def _evidence_view(case: dict, record: dict, loader=_disk_loader) -> tuple[dict, dict, list]:
     """(items by id, state by id, integrity errors) across the case's input bundle, as the
-    answering agent received it, and the record's own outbound bundle. Input states win: an item
-    the agent was denied stays denied even if its reply carried it forward."""
+    answering agent received it, the consolidated bundle it held when it concluded
+    (`evidence_in_hand`: the Analyst's phase B reasons from the specialists' replies,
+    not from its own phase-A bundle), and the record's own outbound bundle. Earlier states win:
+    an item the agent was denied in the input stays denied even if a later bundle carried it."""
     now = ev.parse_ts(case["now"])
+    policy = loader(case["policy"]) if case.get("policy") else None
     items, states, errors = {}, {}, []
     if case.get("input"):
-        policy = loader(case["policy"]) if case.get("policy") else None
         bundle = loader(case["input"])
         result = ev.validate(bundle, receiver=case["receiver"], policy=policy, now=now)
         if result["outcome"] == "accepted":  # a rejected bundle contributes nothing (EVIDENCE.md)
             for it in bundle["items"]:
                 items.setdefault(it["evidence_id"], it)
             states.update(result["item_states"])
+    hand = record.get("evidence_in_hand")
+    if hand is not None:
+        result = ev.validate(hand, receiver=case["receiver"], policy=policy, now=now)
+        if result["outcome"] != "accepted":
+            errors.append(f"evidence_in_hand rejected: {','.join(result['reasons'])}")
+        else:
+            for it in hand["items"]:
+                items.setdefault(it["evidence_id"], it)
+            for eid, state in result["item_states"].items():
+                states.setdefault(eid, state)
     out = record.get("bundle")
     if out is not None:
         result = ev.validate(out, receiver=out.get("receiver") if isinstance(out, dict) else None, now=now)
@@ -145,7 +168,34 @@ def _integrity_errors(case: dict | None, record) -> list:
             errs.append(f"conclusions[{i}] missing {', '.join(missing)}")
     if record.get("mode") == "on" and record.get("bundle") is None:
         errs.append("mode=on record carries no outbound bundle")
+    errs += _token_errors(record.get("tokens"))
     return errs
+
+
+def _token_errors(tokens) -> list:
+    """`tokens` is optional; when present it is agent -> the four non-negative integer counts."""
+    if tokens is None:
+        return []
+    if not isinstance(tokens, dict) or not tokens:
+        return ["tokens must be a non-empty object of agent -> counts"]
+    errs = []
+    for agent, counts in tokens.items():
+        if not isinstance(counts, dict) or set(counts) != set(TOKEN_KEYS):
+            errs.append(f"tokens[{agent}] must set exactly {', '.join(TOKEN_KEYS)}")
+            continue
+        for k in TOKEN_KEYS:
+            v = counts[k]
+            if isinstance(v, bool) or not isinstance(v, int) or v < 0:
+                errs.append(f"tokens[{agent}].{k} must be a non-negative integer")
+    return errs
+
+
+def token_totals(tokens) -> tuple[dict | None, int | None]:
+    """(raw totals over agents, cost-weighted total) or (None, None) when the record has no tokens."""
+    if not tokens:
+        return None, None
+    raw = {k: sum(int(c[k]) for c in tokens.values()) for k in TOKEN_KEYS}
+    return raw, round(sum(raw[k] * TOKEN_WEIGHTS[k] for k in TOKEN_KEYS))
 
 
 # ----------------------------------------------------------------------------- score one record
@@ -240,6 +290,7 @@ def score_record(case: dict | None, record, loader=_disk_loader) -> dict:
         "end_to_end_seconds": record["end_to_end_seconds"],
         "killed": bool(record["killed"]),
     }
+    metrics["tokens"], metrics["cost_weighted_tokens"] = token_totals(record.get("tokens"))
     failed = {g: v for g, v in gates.items() if v}
     return {"case_id": case["case_id"], "mode": record["mode"], "revisions": record["revisions"],
             "gates": failed, "pass": not failed, "metrics": metrics}
@@ -284,14 +335,19 @@ def compare(baseline: dict, candidate: dict, thresholds: dict) -> dict:
         for cid, runs in grouped.items():
             if len(runs) != 1:
                 problems.append(f"{side}: {len(runs)} records for case {cid!r} (need exactly 1)")
+    shared = sorted(set(base) & set(cand), key=str)
+    # Paired: the same cases on both sides (fixtures, or one alert replayed in each mode); per-run checks
+    # apply and aggregates are totals. Unpaired (organic samples: each mode saw different alerts,
+    # so the case sets are disjoint): no per-run checks, aggregates are per-run means, n is the smaller
+    # side. A partial overlap is neither and stays a problem.
+    paired = bool(shared) or not (base and cand)
     missing = sorted(set(base) ^ set(cand), key=str)
-    if missing:
+    if missing and paired:
         problems.append(f"cases not in both runs: {missing}")
     gate_failures = {name: r["gates"] for cid, runs in cand.items() for name, r in runs if r["gates"]}
     baseline_gate_hits = {name: sorted(r["gates"]) for cid, runs in base.items() for name, r in runs if r["gates"]}
 
     per_run = []
-    shared = sorted(set(base) & set(cand), key=str)
     pairs = [(cid, base[cid][0][1], cand[cid][0][1]) for cid in shared
              if base[cid][0][1]["metrics"] and cand[cid][0][1]["metrics"]]
     for cid, b, c in pairs:
@@ -311,40 +367,79 @@ def compare(baseline: dict, candidate: dict, thresholds: dict) -> dict:
         check("silent gaps", cm["silent_gaps"] <= pr["silent_gaps_max"], bm["silent_gaps"], cm["silent_gaps"])
         check("killed", not cm["killed"], bm["killed"], cm["killed"])
 
-    n = len(pairs)
+    if paired:
+        bms = [b["metrics"] for _, b, _ in pairs]
+        cms = [c["metrics"] for _, _, c in pairs]
+        n = len(pairs)
+    else:
+        bms = [r["metrics"] for runs in base.values() for _, r in runs if r["metrics"]]
+        cms = [r["metrics"] for runs in cand.values() for _, r in runs if r["metrics"]]
+        n = min(len(bms), len(cms))
     enforced = n >= thresholds["small_n"]
-    bms = [b["metrics"] for _, b, _ in pairs]
-    cms = [c["metrics"] for _, _, c in pairs]
 
     def total(ms, key):
-        return sum(m[key] for m in ms)
+        """Paired: the sum over the pairs. Unpaired: the per-run mean, so sides of different size compare."""
+        vals = [m[key] for m in ms]
+        if paired:
+            return sum(vals)
+        return round(statistics.mean(vals), 4) if vals else None
+
+    def paired_totals(key):
+        """(baseline, candidate, runs measured) for a cost metric. Paired: totals over the pairs where BOTH
+        sides carry it, so a side missing it on some runs cannot tilt the ratio. Unpaired: per-run means
+        over the runs that carry it on each side; the counts go in the bar text."""
+        if paired:
+            both = [(bm[key], cm[key]) for bm, cm in zip(bms, cms) if bm.get(key) is not None and cm.get(key) is not None]
+            if not both:
+                return None, None, f"{0}/{n} runs measured"
+            return sum(b for b, _ in both), sum(c for _, c in both), f"{len(both)}/{n} runs measured"
+        bv = [m[key] for m in bms if m.get(key) is not None]
+        cv = [m[key] for m in cms if m.get(key) is not None]
+        return (_mean(bv), _mean(cv), f"{len(bv)}/{len(bms)} baseline, {len(cv)}/{len(cms)} candidate runs measured")
 
     def ratio(cv, bv):
         return round(cv / bv, 4) if bv else None
 
-    b_ctx, c_ctx = total(bms, "context_bytes"), total(cms, "context_bytes")
     b_lat = statistics.median([m["end_to_end_seconds"] for m in bms]) if bms else None
     c_lat = statistics.median([m["end_to_end_seconds"] for m in cms]) if cms else None
     aggregate = []
 
-    def agg(measure, bv, cv, bar, ok):
+    def agg(measure, bv, cv, bar, ok, enforce=True):
         aggregate.append({"measure": measure, "baseline": bv, "candidate": cv, "bar": bar,
-                          "ok": bool(ok), "enforced": enforced})
+                          "ok": bool(ok), "enforced": enforced and enforce})
 
     c_recall, c_prec = _mean(m["recall"] for m in cms), _mean(m["precision"] for m in cms)
     agg("recall mean", _mean(m["recall"] for m in bms), c_recall, f">= {ag['recall_mean_min']}",
         c_recall is None or c_recall >= ag["recall_mean_min"])
-    agg("precision mean", _mean(m["precision"] for m in bms), c_prec, f">= {ag['precision_mean_min']}",
-        c_prec is None or c_prec >= ag["precision_mean_min"])
-    agg("behaviour correct", sum(m["behaviour_ok"] for m in bms), sum(m["behaviour_ok"] for m in cms),
-        ">= baseline", sum(m["behaviour_ok"] for m in cms) >= sum(m["behaviour_ok"] for m in bms))
-    agg("unsupported conclusions", total(bms, "unsupported_conclusions"), total(cms, "unsupported_conclusions"),
-        "<= baseline", total(cms, "unsupported_conclusions") <= total(bms, "unsupported_conclusions"))
-    agg("duplicate sensor calls", total(bms, "duplicate_calls"), total(cms, "duplicate_calls"),
-        "<= baseline", total(cms, "duplicate_calls") <= total(bms, "duplicate_calls"))
-    ctx_ratio = ratio(c_ctx, b_ctx)
-    agg("context bytes", b_ctx, c_ctx, f"<= {ag['context_bytes_ratio_max']}x baseline (ratio {ctx_ratio})",
-        ctx_ratio is None or ctx_ratio <= ag["context_bytes_ratio_max"])
+    # Precision: enforced only when the reviewed thresholds file carries precision_mean_min.
+    # A free-form read (a data-lake or GraphQL query, an aws CLI call) has no entity key, so it can never
+    # be one of the case's keys and operational runs score near zero in every mode.
+    prec_bar = ag.get("precision_mean_min")
+    if prec_bar is None:
+        agg("precision mean", _mean(m["precision"] for m in bms), c_prec,
+            "reported only: no reviewed precision_mean_min", True, enforce=False)
+    else:
+        agg("precision mean", _mean(m["precision"] for m in bms), c_prec, f">= {prec_bar}",
+            c_prec is None or c_prec >= prec_bar)
+    b_beh, c_beh = total(bms, "behaviour_ok"), total(cms, "behaviour_ok")
+    agg("behaviour correct" + ("" if paired else " (fraction)"), b_beh, c_beh, ">= baseline",
+        (c_beh or 0) >= (b_beh or 0))
+    b_uns, c_uns = total(bms, "unsupported_conclusions"), total(cms, "unsupported_conclusions")
+    agg("unsupported conclusions" + ("" if paired else " (per run)"), b_uns, c_uns, "<= baseline", (c_uns or 0) <= (b_uns or 0))
+    b_dup, c_dup = total(bms, "duplicate_calls"), total(cms, "duplicate_calls")
+    agg("duplicate sensor calls" + ("" if paired else " (per run)"), b_dup, c_dup, "<= baseline", (c_dup or 0) <= (b_dup or 0))
+    # Cost: staged bytes and cost-weighted tokens. Each row is enforced only when the reviewed
+    # thresholds file carries its key; a row without a key, or without numbers on both sides, is reported.
+    for key, metric, label in COST_BARS:
+        bv, cv, coverage = paired_totals(metric)
+        r = ratio(cv, bv) if bv is not None and cv is not None else None
+        bar = ag.get(key)
+        if not paired:
+            label += " (per run)"
+        if bar is None:
+            agg(label, bv, cv, f"reported only: no reviewed {key} (ratio {r}; {coverage})", True, enforce=False)
+        else:
+            agg(label, bv, cv, f"<= {bar}x baseline (ratio {r}; {coverage})", r is None or r <= bar)
     lat_ratio = ratio(c_lat, b_lat) if b_lat is not None and c_lat is not None else None
     agg("latency median (s)", b_lat, c_lat, f"<= {ag['latency_median_ratio_max']}x baseline (ratio {lat_ratio})",
         lat_ratio is None or lat_ratio <= ag["latency_median_ratio_max"])
@@ -354,7 +449,8 @@ def compare(baseline: dict, candidate: dict, thresholds: dict) -> dict:
     revisions = {side: sorted({json.dumps(r["revisions"], sort_keys=True) for runs in g.values()
                                for _, r in runs if r.get("revisions")})
                  for side, g in (("baseline", base), ("candidate", cand))}
-    return {"pass": ok, "n": n, "aggregates_enforced": enforced, "problems": problems,
+    return {"pass": ok, "n": n, "paired": paired, "baseline_runs": len(bms), "candidate_runs": len(cms),
+            "aggregates_enforced": enforced, "problems": problems,
             "gate_failures": gate_failures, "baseline_gate_hits": baseline_gate_hits,
             "per_run": per_run, "aggregate": aggregate,
             "revisions": {k: [json.loads(v) for v in vs] for k, vs in revisions.items()},
@@ -362,7 +458,10 @@ def compare(baseline: dict, candidate: dict, thresholds: dict) -> dict:
 
 
 def report(cmp: dict) -> str:
-    lines = [f"**Evidence-grounding comparison: {'PASS' if cmp['pass'] else 'FAIL'}** (n = {cmp['n']}; "
+    pairing = ("paired by case" if cmp.get("paired", True)
+               else f"unpaired samples: {cmp.get('baseline_runs')} baseline and {cmp.get('candidate_runs')} candidate runs, "
+                    "aggregates are per-run means, no per-run checks")
+    lines = [f"**Evidence-grounding comparison: {'PASS' if cmp['pass'] else 'FAIL'}** (n = {cmp['n']}; {pairing}; "
              f"aggregates {'enforced' if cmp['aggregates_enforced'] else 'directional, n below the small-n bar'}; "
              f"thresholds reviewed by {cmp['thresholds_reviewed'].get('by')} on {cmp['thresholds_reviewed'].get('date')})", ""]
     for p in cmp["problems"]:
@@ -376,7 +475,10 @@ def report(cmp: dict) -> str:
                   "; ".join(f"{n}: {', '.join(g)}" for n, g in sorted(cmp["baseline_gate_hits"].items()))]
     lines += ["", "| Measure | Baseline | Candidate | Bar | OK |", "|---|---|---|---|---|"]
     for a in cmp["aggregate"]:
-        mark = ("✅" if a["ok"] else "❌") if a["enforced"] else ("↗ ok" if a["ok"] else "↘ miss")
+        if a["bar"].startswith("reported only"):
+            mark = "— reported"
+        else:
+            mark = ("✅" if a["ok"] else "❌") if a["enforced"] else ("↗ ok" if a["ok"] else "↘ miss")
         lines.append(f"| {a['measure']} | {a['baseline']} | {a['candidate']} | {a['bar']} | {mark} |")
     misses = [r for r in cmp["per_run"] if not r["ok"]]
     lines += ["", f"Per-run checks: {len(cmp['per_run']) - len(misses)}/{len(cmp['per_run'])} ok"]
@@ -385,8 +487,12 @@ def report(cmp: dict) -> str:
     lines += ["", "Revisions:"]
     for side, revs in cmp["revisions"].items():
         for r in revs:
+            skills = r.get("skills") or {}
+            # operational annotations record one repo commit for every skill ("<repo> <sha>");
+            # synthetic records map slug -> commit
+            skills_text = skills if isinstance(skills, str) else ", ".join(f"{k}@{v}" for k, v in sorted(skills.items()))
             lines.append(f"- {side}: model `{r.get('model')}` · image `{r.get('image')}` · corpus `{r.get('corpus')}` · "
-                         f"skills {', '.join(f'{k}@{v}' for k, v in sorted((r.get('skills') or {}).items()))}")
+                         f"skills {skills_text}")
     return "\n".join(lines) + "\n"
 
 

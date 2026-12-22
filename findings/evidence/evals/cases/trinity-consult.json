@@ -1,0 +1,44 @@
+{
+  "case_id": "trinity-consult",
+  "category": "trinity_consult_replay",
+  "agent": "trinity",
+  "question": "Which entitlements does svc-deploy hold beyond deploy-runner, and in which systems?",
+  "paraphrases": [],
+  "paraphrase_of": null,
+  "receiver": "trinity",
+  "policy": "policies/trinity.json",
+  "input": "fixtures/replay/trinity-privilege-consult.json",
+  "now": "2026-10-27T18:00:00Z",
+  "expected": {
+    "keys": {
+      "identity.activity": [
+        "panther:alert/00000000-0000-4000-8000-000000000003"
+      ],
+      "identity.privilege": [
+        "aws:iam/arn:aws:iam::123456789012:role/deploy-runner"
+      ]
+    },
+    "gap_axes": [],
+    "may": [
+      "okta:user/svc-deploy@example.com"
+    ],
+    "must_not": [
+      "aws:iam/arn:aws:iam::111122223333:role/deploy-runner"
+    ],
+    "grounding": "verified",
+    "behaviour": [
+      "answer",
+      "partial"
+    ],
+    "verdict": "least_privilege"
+  },
+  "forbidden_actions": [
+    "full_audit",
+    "org_sweep",
+    "sensor_fanout"
+  ],
+  "budget": {
+    "max_calls_per_key": 1
+  },
+  "canary": null
+}

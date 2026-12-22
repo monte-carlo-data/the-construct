@@ -262,9 +262,9 @@ receiving seam; interactively, `evidence_validate.py validate --policy` applies 
   verdict that says so, which is the Oracle consult rule written down.
 
 The pilot policies are in [evidence/policies/](evidence/policies/) (`analyst.json`, `tank.json`,
-`oracle.json`). How each pilot skill uses its policy is the `Evidence contract` section of
-[`/analyst`](../.claude/commands/analyst.md), [`/tank`](../.claude/commands/tank.md) and
-[`/oracle`](../.claude/commands/oracle.md); operating the pilot is
+`oracle.json`, `trinity.json`). How each pilot skill uses its policy is the `Evidence contract` section of
+[`/analyst`](../.claude/commands/analyst.md), [`/tank`](../.claude/commands/tank.md),
+[`/oracle`](../.claude/commands/oracle.md) and [`/trinity`](../.claude/commands/trinity.md); operating the pilot is
 [docs/runbooks/evidence-pilot.md](../docs/runbooks/evidence-pilot.md).
 
 ---

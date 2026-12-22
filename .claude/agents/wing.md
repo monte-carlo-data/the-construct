@@ -121,10 +121,17 @@ How to read the risk signals (so callers don't carry this):
 - **`aiStatus`** on an app — flags a discovered **AI** application. An AI app connected by a person,
   with no prior review, is the shadow-AI signal (routes to Morpheus/Oracle).
 - **`classification` / `compliances`** on an app — Wing's authorization/sensitivity verdict.
-  `classification` is one of `Unclassified` / `Authorized` / `Internal` / `Forbidden`; a
-  `Forbidden` or still-`Unclassified` app in real use is the unauthorized-SaaS signal (Oracle), and
-  a regulated `compliances` tag on it is the compliance angle (Keymaker). An app reached by an
-  over-broad grant is a data-blast-radius signal (Merovingian).
+  `classification` is one of `Unclassified` / `Authorized` / `Internal` / `Forbidden`. A
+  `Forbidden` app in real use is the unauthorized-SaaS signal (Oracle), and a regulated
+  `compliances` tag on it is the compliance angle (Keymaker). An app reached by an over-broad
+  grant is a data-blast-radius signal (Merovingian).
+- **`Unclassified` means nobody set the label in Wing. It does not mean the app is unapproved.**
+  Report it as "Unclassified in Wing (label not set); approval not known from Wing", and tell the
+  caller to check your approved-application catalogue
+  ([knowledge/Centralized_Internal_Applications.md](../../knowledge/Centralized_Internal_Applications.md))
+  before anyone writes "unsanctioned", "unauthorized" or "shadow". Never use those words for an
+  `Unclassified` app yourself. An `Unclassified` app in real use is a question for Oracle to check against the
+  catalogue, not a finding.
 - **`scopes`** on a connection — the OAuth grant's blast radius. Broad scopes (`drive`, `mail`,
   `admin.directory`, `*.readonly` across a whole workspace) on a `Forbidden`/regulated `targetApp`
   is the over-broad-grant signal (Trinity + Merovingian).
@@ -150,6 +157,18 @@ Return, where relevant:
   finding is not currently being exploited across SaaS."*
 
 Keep it tight. The caller is mid-decision; give it signal, not an inventory export.
+
+### Two counts that are easy to get wrong
+
+- **Count the identities that hold the scope, not the app's users.** An app's user total is
+  everyone connected to it by any route, including sign-in only. When the question is "who can
+  send mail", "who can read Drive" or any other capability, pull the app's connections and count
+  the identities whose grant carries that scope. Report both numbers and label them: "45 of 60
+  users hold `gmail.send`". Say how many of those identities are inactive.
+- **Check how common a trait is before you call it specific.** Before you report that an identity
+  has an alias domain, an org unit, a missing MFA factor or an app as something that sets it
+  apart, count how many other identities have the same thing. Report the trait with that count:
+  "these three alias domains are on about 400 identities" is a tenant setting, not a lead.
 
 ---
 

@@ -329,7 +329,8 @@ class HandoffChain(unittest.TestCase):
 
 
 class ReplayScenarios(unittest.TestCase):
-    """The five synthetic pilot investigations: each pinned outcome matches its intent."""
+    """The five synthetic pilot investigations plus Trinity's consult: each
+    pinned outcome matches its intent."""
 
     def _run(self, name, receiver, policy_name=None):
         pol = policy(policy_name) if policy_name else None
@@ -379,6 +380,43 @@ class ReplayScenarios(unittest.TestCase):
         for claim in stripped["claims"]:
             self.assertNotIn(denied[0], claim["supported_by"] + claim["contradicted_by"])
         self.assertEqual(ev.validate(stripped, receiver="tank", policy=policy("tank.json"), now=NOW)["outcome"], "accepted")
+
+    def test_trinity_privilege_consult_asks_only_for_identity_privilege(self):
+        # The Analyst's Panther read covers identity.activity; Trinity's own axis is the one gap,
+        # so the trailer is one targeted read for the named principal, never the Steps 0-9 audit.
+        self.assertEqual(ev.check_policy(policy("trinity.json")), [])
+        result = self._run("replay/trinity-privilege-consult.json", "trinity", "trinity.json")
+        self.assertEqual(result["outcome"], "accepted")
+        self.assertEqual(result["grounding"], "partial")
+        self.assertEqual(result["not_covered"], ["identity.privilege"])
+        self.assertEqual(list(result["item_states"].values()), ["fresh"])
+        self.assertEqual(result["questions"], {"q4": "open"})
+
+
+class PilotSkillSections(unittest.TestCase):
+    """Every evidence producer carries the additive section, names its policy, and Trinity's consult
+    rules are present verbatim."""
+
+    SKILLS = ("analyst", "tank", "oracle", "trinity")
+
+    def _skill(self, name):
+        return (REPO_ROOT / ".claude" / "commands" / f"{name}.md").read_text(encoding="utf-8")
+
+    def test_every_producer_has_the_section_and_names_its_policy(self):
+        for name in self.SKILLS:
+            with self.subTest(skill=name):
+                text = self._skill(name)
+                self.assertEqual(text.count("\n## Evidence contract (grounded handoffs pilot)\n"), 1)
+                self.assertIn(f"findings/evidence/policies/{name}.json", text)
+                self.assertTrue((ev.EVIDENCE_DIR / "policies" / f"{name}.json").is_file())
+
+    def test_trinity_consult_never_widens_to_an_audit(self):
+        text = self._skill("trinity")
+        section = text.split("\n## Evidence contract (grounded handoffs pilot)\n", 1)[1]
+        for phrase in ("never the Steps 0–9 audit", '"allowed_receivers": ["concierge", "analyst"]',
+                       "`producer: \"trinity\"`", "Query only these gaps", "evidence rejected:", "INCOMPLETE"):
+            with self.subTest(phrase=phrase):
+                self.assertIn(phrase, section)
 
 
 class SchemaAgreesWithValidator(unittest.TestCase):

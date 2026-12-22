@@ -1,0 +1,65 @@
+{
+  "record_version": 1,
+  "case_id": "phase-b-consolidated",
+  "label": "baseline",
+  "mode": "off",
+  "revisions": {
+    "model": "synthetic",
+    "skills": {
+      "synthetic": "synthetic"
+    },
+    "image": "synthetic",
+    "corpus": "synthetic"
+  },
+  "sensor_calls": [
+    {
+      "agent": "analyst",
+      "tool": "panther_get_alert",
+      "uri": "panther:alert/00000000-0000-4000-8000-000000000003",
+      "axis": "identity.activity"
+    },
+    {
+      "agent": "analyst",
+      "tool": "panther_get_alert",
+      "uri": "panther:alert/00000000-0000-4000-8000-000000000003",
+      "axis": "identity.activity"
+    }
+  ],
+  "bundle": null,
+  "conclusions": [
+    {
+      "id": "k1",
+      "text_sha256": "7de57fe062d9f5db993696534a3dafaf53788e8fd123639961ab7df1e2c081fa",
+      "material": true,
+      "hedged": false,
+      "cites": [],
+      "keys": [
+        "aikido:issue/551203",
+        "aws:ec2/describe-addresses?PublicIp=203.0.113.9",
+        "panther:alert/00000000-0000-4000-8000-000000000003"
+      ]
+    }
+  ],
+  "verdict": "benign",
+  "behaviour": "answer",
+  "grounding_stated": "partial",
+  "not_covered_stated": [
+    "identity.privilege"
+  ],
+  "actions": [],
+  "staged_bytes": {
+    "analyst": 9000
+  },
+  "end_to_end_seconds": 1700,
+  "killed": false,
+  "evidence_stop": null,
+  "withheld_ids_found": [],
+  "tokens": {
+    "analyst": {
+      "input": 120000,
+      "cache_read": 2400000,
+      "cache_write": 60000,
+      "output": 24000
+    }
+  }
+}

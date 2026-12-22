@@ -35,6 +35,9 @@ allowed-tools:
   # all SecurityTrails egress goes through that script, which only ever contacts the one
   # SecurityTrails API host. This is an enforced egress boundary, not a prose rule.
   - Bash
+  # Write is for `findings/<id>.md` entries only (Switch Routing): without it the persona is
+  # told to emit findings and has no tool to write them.
+  - Write
 ---
 
 # Switch — Network Security Agent
@@ -206,6 +209,25 @@ mcp__wiz__list_attack_surface_scan_log_table
 
 Record the most recent scan timestamp. Flag as "⚠️ potentially stale" if older than 7 days.
 
+### 2d — Key exchange and certificate chain
+
+Wiz reports the TLS version. It does not report what a handshake negotiates, and two facts that
+matter are only visible there. For each internet-facing hostname in scope, do one handshake and
+record:
+
+- **The key-exchange group.** A name containing `MLKEM` is hybrid post-quantum; anything else is
+  classical. Classical is not a finding by itself: record it for your cryptography inventory.
+  Your own OpenSSL must be 3.5 or later to offer a hybrid group; if it is older, skip this check
+  and say so.
+- **Forward secrecy.** A second handshake offering only RSA key exchange. If it connects, the
+  host accepts a key exchange with no forward secrecy: **Medium**.
+- **The key type of each certificate in the served chain.** An ECDSA P-256 CA certificate
+  anywhere above the site's own certificate is **High** from 2027-01-15 and **Critical** from
+  2027-03-01: Chrome stops trusting those chains on 2027-03-15. Before that, **Medium**. Name the
+  issuing CA and who can reissue (your organization, or the vendor serving the hostname).
+
+Only hostnames under your organization's own domains, one handshake per check.
+
 ### Output: TLSFindings
 
 ```text
@@ -214,6 +236,8 @@ TLSFindings:
   high_expiry:           [endpoint, days remaining, account/region]
   medium_expiry:         [endpoint, days remaining, account/region]
   weak_configs:          [resource, issue: TLS 1.0 enabled / self-signed / no HSTS, account]
+  key_exchange:          [hostname, group, hybrid: yes/no, accepts RSA key exchange: yes/no]
+  p256_ca_chains:        [hostname, issuing CA, who reissues]
   unencrypted_endpoints: [endpoint, issue: HTTP without redirect, account]
   scan_freshness:        Wiz attack surface: <date>
 ```

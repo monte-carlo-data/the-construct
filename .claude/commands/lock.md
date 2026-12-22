@@ -123,6 +123,7 @@ Did the shift-left checks actually run for this candidate?
 | CI hardened (`/bane`) | Workflow changes reviewed; pinned actions + scoped permissions |
 | IaC reviewed (`/hamann`) | IaC changes reviewed |
 | Security tests (`/mouse`) | Security tests added/updated alongside security-relevant changes |
+| Repo security context | If your organization keeps a per-repo security context file (e.g. `.security/context.md`): it is present on the default branch, carries every required section (purpose, exposure, authentication, data, owner), and has a `reviewed:` date within 180 days. Missing or stale is a **non-blocking gap**: name it and point at your schema for the file. The stamp is self-declared: a freshness hint, not an authority |
 
 `.work/<ticket>/` plans and reviews are the usual local record. **Absence of evidence is a GAP, not
 a failure** — say precisely what's missing and what would close it. Do not infer a check ran because

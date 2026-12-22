@@ -42,7 +42,7 @@ A reader maps any slug straight to `/<slug>`.
 | 4 | **Leaked secret in source code** | `[merovingian, john-wick]` | Blast radius — what data does the secret reach? (Merovingian.) Contain if it looks used (John Wick). Rotation is named for the repo owner / platform team in the body. | cypher, niobe |
 | 5 | **Secret found in cloud infrastructure (not code)** | `[merovingian, oracle]` | Data-classification blast radius (Merovingian); shadow/unreviewed asset angle (Oracle). | cypher, switch |
 | 6 | **Shadow AI / exposed endpoint — a *person* is responsible** | `[morpheus]` | Just-in-time awareness outreach to the employee who shipped it. | oracle, neo |
-| 7 | **Shadow AI / exposed endpoint — *infra*, no clear person** | `[]` (+ owner ticket) | No agent owns generic infra remediation. `suggested_next: []`; name the owning team in *Recommended action* and file the owner ticket. Use the catch-all (row 19) → `[security-steve]` if the architectural risk needs triage. | oracle |
+| 7 | **Shadow AI / exposed endpoint — *infra*, no clear person** | `[]` (+ owner ticket) | No agent owns generic infra remediation. `suggested_next: []`; name the owning team in *Recommended action* and file the owner ticket. Use the catch-all (row 19) → `[security-steve]` (or `[concierge]` from a container) if the architectural risk needs triage. | oracle |
 | 7b | **Shadow AI / exposed endpoint — critical, sensitive data live** | `[john-wick]` | Critical exposure of sensitive data is an incident, not just a coaching moment (subsumes row 1 for this type). | oracle |
 | 8 | **Newly-public sensitive data store** | `[john-wick, niobe]` | Contain the exposure (John Wick); fix the trust-boundary / architecture that allowed it (Niobe). | merovingian, switch |
 | 9 | **Shadow SaaS / unauthorized third-party integration** | `[oracle]` | Shadow-IT triage owns unreviewed SaaS and OAuth apps. | merovingian, trinity |
@@ -56,7 +56,7 @@ A reader maps any slug straight to `/<slug>`.
 | 16 | **PR or SDD needs security-architecture review** | `[architect]` | Code-level / design review of a change. | niobe, cypher, tracer |
 | 17 | **Developer / employee awareness or coaching needed** | `[morpheus]` | Just-in-time security-awareness outreach (never disciplinary — see Morpheus runbook). | all agents |
 | 18 | **Risk needs to land in the register** | `[keymaker]` | Record the treatment decision in the risk register. | seraph, tank |
-| 19 | **Catch-all — genuinely cross-domain or unclassifiable** | `[security-steve]` | The cross-domain concierge / orchestrator is the backstop so **no finding dead-ends**. | any agent |
+| 19 | **Catch-all — genuinely cross-domain or unclassifiable** | Per plane: `[security-steve]` when the emitter runs in interactive Claude Code (the local plane); `[concierge]` when it runs as a headless Matrix agent on the queue runtime (the container plane) | The cross-domain concierge / orchestrator is the backstop so **no finding dead-ends**. The two never route to each other: a container finding stays on the container plane, where the Concierge fans it out to the credential-holding sub-agents; a local finding stays with Steve. | any agent |
 | 20 | **Resiliency / continuous-verification gap — a chaos experiment proved a security control didn't behave as believed** | `[niobe]` — detection/alerting/architecture gap or a confirmed single point of failure | A failed chaos experiment is an *architecture* problem: the redundancy / monitoring design needs fixing (Niobe). Add `switch` if the gap is network-path redundancy; add `keymaker` (+`seraph`) if it falsifies an availability control you attest to. | smith |
 | 20b | **Chaos restore could not confirm recovery — a security system is degraded *now*** | `[john-wick]` | Smith found/left something degraded and couldn't restore it — an active operational incident, not a backlog item (subsumes row 1 for this type). Almost always `severity: critical`. | smith |
 | 21 | **Deployment drift — live AWS diverges from declared Spacelift/Terraform state** | Route by what drifted: `[switch]` when the drift opens/closes a network path (SG, firewall, VPC, public endpoint); `[merovingian]` when a data store is involved; `[keymaker]` (+`seraph`) when the drifted resource is a guardrail/control you attest to (SCP, CloudTrail, GuardDuty, permission boundary) | A drifted resource is evidence the declared posture is no longer true — the route follows the security surface the drift touches. **Operational-only drift** (no security surface) carries `suggested_next: []` with the owning team named in *Recommended action* (human-team rule). Never remediate drift by hand — the fix is a PR against your infrastructure IaC repo. | skidbladnir |
@@ -88,7 +88,7 @@ it sets `suggested_next` by this **deterministic** procedure:
 6. The resulting set is `suggested_next`. If it is empty *and* the only next step is a human team,
    that is a legitimate `[]` — see [Human-team remediation](#human-team-remediation-is-not-an-agent-handoff).
    If it is empty and you genuinely can't classify the finding, use the catch-all (row 19) →
-   `[security-steve]`.
+   `[security-steve]` from interactive Claude Code, `[concierge]` from a headless Matrix agent.
 
 Because every slug came from a matrix row, the resulting `suggested_next` is **defensible**: you
 can point at the row that justifies each handoff.
@@ -229,8 +229,8 @@ never sanctions is **off-matrix**: flagged as a possible poisoned finding and **
 **The matrix-target allow-set** (the union of every row's `suggested_next` column above):
 
 ```text
-architect, keymaker, john-wick, merovingian, morpheus, neo,
-niobe, oracle, security-steve, seraph, switch, trinity        (12 slugs)
+architect, concierge, keymaker, john-wick, merovingian, morpheus, neo,
+niobe, oracle, security-steve, seraph, switch, trinity        (13 slugs)
 ```
 
 > **Derived, not hand-maintained.** This set is the union of the `suggested_next` column of the
@@ -240,16 +240,19 @@ niobe, oracle, security-steve, seraph, switch, trinity        (12 slugs)
 > the matrix.) (Rows 20/20b added `smith` as an emitter but route only to already-listed
 > targets — niobe / switch / john-wick / keymaker / seraph — so the allow-set is unchanged; `tracer`
 > likewise emits into rows 13/15/16/19 but routes only to already-listed targets — architect / neo /
-> keymaker / seraph / security-steve — so the allow-set is still these 12. `on-call` likewise emits
+> keymaker / seraph / security-steve — so the allow-set did not grow. `on-call` likewise emits
 > into rows 1/15b/20b but routes only to already-listed `john-wick`, so the allow-set is unchanged.
 > `analyst` (detection validation/triage) likewise emits into rows 1/13/14/15 but routes only to
 > already-listed targets — `john-wick` / `keymaker` / `seraph` / `neo` — so the allow-set is unchanged.
 > The **sensor tier** — `panther`, `wing`, `bedrock`, and `aws` — likewise
 > emits findings but routes only to already-listed targets — `john-wick` / `oracle` / `morpheus` /
-> `trinity` / `merovingian` / `keymaker` / `seraph` / `switch` / `niobe` / `neo` — so the allow-set is
-> still these 12. `skidbladnir` (AWS account deployment) likewise emits into rows
+> `trinity` / `merovingian` / `keymaker` / `seraph` / `switch` / `niobe` / `neo` — so the allow-set did
+> not grow. `skidbladnir` (AWS account deployment) likewise emits into rows
 > 11/12/13/21 but routes only to already-listed targets — `switch` / `merovingian` / `keymaker` /
-> `seraph` / `security-steve` — so the allow-set is unchanged.) The roster
+> `seraph` / `security-steve` — so the allow-set is unchanged. The one addition since the original
+> 12 is `concierge`, which row 19 names as the catch-all for the container plane. `security-steve`
+> stays the local-plane catch-all: an interactive Claude Code session has no caller path to the
+> queue-driven Concierge.) The roster
 > slugs deliberately *absent* — `cypher`, `tank`, `trainman`, `smith`, `logos`, `sentinel`, `tracer`,
 > `on-call`, `analyst`, `skidbladnir`, and the sensor tier `panther` / `wing` / `bedrock` / `aws` —
 > are **emit-only** agents: they appear only in the matrix's "typically emitted by" column, never as a
@@ -263,7 +266,7 @@ niobe, oracle, security-steve, seraph, switch, trinity        (12 slugs)
 > `suggested_next` naming any of the ten is therefore **off-matrix**, and a finding claiming
 > `agent: dozer` **fails roster validation**. Both are intended. They reach the roster by **calling
 > agents read-only** (intra-run sub-agent dispatch, like The Analyst's fan-out), never by handoff — so
-> the allow-set stays these 12.
+> the allow-set does not grow.
 
 ### Rule 3 — Consequential actions stay human-gated on the cascade path too
 
@@ -320,7 +323,8 @@ a handoff rule, change it **here first**, then reconcile the affected agent tabl
 | `bedrock` | 1, 9, 10, 12, 13 (DSPM / data-security sensor — emit-only; never a route target) |
 | `aws` | 1, 3, 5, 7, 8, 10, 11, 12, 13, 15, 20 (cloud control-plane sensor — emit-only; never a route target) |
 | `skidbladnir` | 11, 12, 13, 21 (deployment drift / tagging gaps — emit-only; never a route target) |
-| `security-steve` | catch-all (row 19); cross-domain |
+| `security-steve` | catch-all (row 19) for the local plane; cross-domain |
+| `concierge` | catch-all (row 19) for the container plane; cross-domain; routes only to the roster's containerized sub-agents, never back to `security-steve` |
 
 > **The engineering SDLC line-up has no row in this table, by design.** `rama-kandra`,
 > `persephone`, `dozer`, `bane`, `apoc`, `mouse`, `hamann`, `lock`, `roland`, `twins` emit into **no**

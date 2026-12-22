@@ -124,7 +124,7 @@ Turn the trigger into one **alert context**:
 | Trigger | How |
 |---|---|
 | `<alert-id>` | `get_alert` → `get_alert_events` (the raw events that fired) → `get_detection` (the rule's intent + its declared severity). |
-| `<alert.json>` | Read the payload; use its fields directly. Cross-check against `get_alert` if the Panther MCP is live and the id is present. |
+| `<alert.json>` | Read the payload; use its fields directly. If a `-systems.json` sits next to it, the runtime drafted STEP 1 for you — see **Runtime draft** below: a zero-gap draft supersedes this row's `get_alert` cross-check too. Otherwise cross-check against `get_alert` if the Panther MCP is live and the id is present. |
 | sweep (no arg) | `list_alerts` for `OPEN`/un-triaged in the window; validate each newest-first. |
 
 Note: Panther's own **AI triage** may be unavailable on your deployment (it is self-hosted-only);
@@ -138,11 +138,11 @@ correlation fields (indexed for exactly this):
 
 | Entity axis | Fields to pull | Owning specialist |
 |---|---|---|
-| **Identity** — user, service account, IAM/Okta principal | `p_any_usernames`, `p_any_emails`, actor/assumed-role ARNs | **trinity** |
+| **Identity** — user, service account, IAM/Okta principal, Okta API token | `p_any_usernames`, `p_any_emails`, actor/assumed-role ARNs | **trinity** |
 | **Network** — IP, host, domain, port | `p_any_ip_addresses`, `p_any_domain_names` | **switch** |
 | **Resource / data store** — S3 ARN, bucket, table, instance | `p_any_aws_arns`, resource name | **merovingian** (+ `bedrock` sensor for DSPM sensitivity) |
 | **Vulnerability / exploit** — CVE, endpoint, payload signature | CVE id, URL path, rule intent | **tank** (real vs FP) → **neo** if exploitability is contested |
-| **SaaS / OAuth / non-human identity** | app, connection, grant | **wing** sensor |
+| **SaaS / OAuth** — third-party app, connection, grant | app, connection, grant | **wing** sensor |
 | **Exposed asset / shadow AI** — public endpoint, unsanctioned app/integration | endpoint, host, app name | **oracle** |
 | **Crypto / secrets / architecture** — weak cipher, exposed secret, trust-boundary/Zero-Trust gap | secret finding, TLS/kms config, resource | **niobe** |
 
@@ -162,10 +162,10 @@ Route by the finding name:
 
 | `finding_name` | What decides the verdict | Real → consult (STEP 2b) |
 |---|---|---|
-| *Third party access to datastores containing sensitive data* | The principal's `assumeRolesConnection`. If it reaches only roles a vendor integration assumes through a conditioned wildcard trust (e.g. Databricks Unity Catalog / external-access roles), it's a false positive (Bedrock ignores the trust policy's `aws:PrincipalArn` condition). If it reaches any other role, the third party is real. | `trinity` (who granted it) + `merovingian` (what it reaches) |
+| *Third party access to datastores containing sensitive data* | The principal's `assumeRolesConnection`. If it reaches only roles a vendor integration assumes through a conditioned wildcard trust (e.g. Databricks Unity Catalog / external-access roles), it's a false positive (Bedrock ignores the trust policy's `aws:PrincipalArn` condition). If it also reaches other roles, read their policies through Trinity's Wiz recipe (Step 4a). When they grant no data access (for example a vendor's list-only access role), it's still a false positive on data access, and the leftover role goes to its owner to be removed. Otherwise the third party is real. | `trinity` (who granted it) + `merovingian` (what it reaches) |
 | *Datastore containing clear text password* | The store's datasets carrying `Clear Text Password`. If they're only Spark/Glue log prefixes, it's a false positive (Spark redacts the values). If it's anything else, treat it as a secret in a datastore. | `niobe` (secret handling) + `merovingian` |
 | *Datastore containing sensitive data is publicly accessible* | `publiclyAccessible` plus the flagged datasets. If the bucket is on the intentional-public list and the data is package metadata or templates, it's a false positive. | `oracle` (exposure) + `merovingian` |
-| *Sensitive data in lower environment* | Never a false positive from Bedrock data alone. Whether dev holds real customer data or fixtures is Merovingian's dev-vs-prod check (its Step 7h). | `merovingian` |
+| *Sensitive data in lower environment* | The store's flagged datasets. If they're all `_delta_log/` prefixes of a Databricks Unity Catalog managed table classifying only Access/Login, it's a false positive (Delta commit identities, not rows — the `_delta_log/` pattern in the `bedrock` sensor's catalogue). Otherwise never a false positive from Bedrock data alone: whether dev holds real customer data or fixtures is Merovingian's dev-vs-prod check (its Step 7h). | `merovingian` |
 
 Most real third-party findings are expected access: customer or partner integration roles, security
 and SaaS vendor roles, warehouse storage integrations, and data-platform control-plane roles. Call
@@ -194,6 +194,30 @@ table above; declare them in STEP 2b when the verdict calls for it:
 Write the enumerated entities **alongside the alert JSON you were handed** — the input path with its
 `.json` suffix replaced by `-systems.json`. This list *is* the fan-out plan.
 
+**Runtime draft.** For the detections a headless consumer's pre-step covers (typically the most
+frequent ones), the consumer has already written `-systems.json` before you started, with
+`"source": "runtime-prestep"`. It holds the STEP 1 table read straight from the payload (each entity
+with its `specialist` and the `from` path it came from), the `accounts`, the `action`, the observed
+`facts`, and `gaps` — what the payload does not carry, each paired with the `panther_reads` entry
+that fills it. When that file exists:
+
+1. Read it. Do **not** re-derive STEP 0–1 from scratch.
+2. **`gaps` empty — a hard skip of STEP 0–1.** The draft carries the detection's declared severity and
+   every entity, account and action the payload names, each with the payload path it came from; there
+   is nothing to verify that the payload did not already state. Do NOT call `get_alert`,
+   `get_detection` or `list_alerts` to cross-check it — that is re-derivation, the exact spend the
+   draft exists to remove. Stamp the file (keep `source`, add `"verified": "runtime-zero-gap"`) and go
+   straight to STEP 2.
+3. **`gaps` non-empty — one pass, on the named reads only.** Fill each `gap` with the `panther_reads`
+   entry the draft pairs it with (for example `get_alert_events` for an id the payload omits), and fix
+   anything the payload shows the draft missed. Do not re-derive what it got right; the cross-checks
+   (`get_alert`, `get_detection`) belong to this pass only.
+4. Overwrite the file with the verified table (keep `source`, add `"verified": true`) and continue from
+   STEP 2.
+
+The draft states facts only; it never carries a verdict, and nothing in it changes the evidence bar
+below.
+
 > **Artifact-path rule — every artifact you write obeys this**, i.e. `-systems.json`, `-consults.json`,
 > `-verdict.json` and `-card.md`: derive the path from the **input alert path** you were given, never
 > from a literal `.work/analyst/...`. A headless consumer stages the alert in its own working directory
@@ -211,7 +235,13 @@ short-circuited upstream, so anything you see here is informative, not dispositi
 ## STEP 2 — Fan out to the specialists (the validation)
 
 For each involved system, dispatch the owning agent as a **sub-agent** with a one-line subject and the
-axis you care about, and collect its read. Run independent dispatches concurrently.
+axis you care about, and collect its read. Run independent dispatches concurrently, **and wait for every
+one of them to return before you start STEP 3.** The Agent tool runs sub-agents in the background by
+default and only notifies you when one completes, so a dispatch you do not explicitly wait on will land
+after the verdict. Pass `run_in_background: false` on each sensor-tier dispatch (or dispatch them all,
+then block until the last notification arrives). A verdict formed before its consults return is a guess
+with a citation. If a consult has not returned by the time you must proceed, STEP 3 names it as an open
+gap and lowers confidence; it never reads as corroborated.
 
 - **panther** (sensor) — *"has this actor/host/endpoint actually done anything in the last 7–30 d, or is this a one-off match?"* Turns a single rule hit into observed behavior. (The Analyst may query Panther directly for simple pivots; use the sub-agent when a full telemetry read is warranted.)
 - **trinity** — *"identity `svc-x@…` named in this alert — privileged? MFA? actually in use?"*
@@ -228,6 +258,17 @@ the selector: no identity entity, no `trinity`; no CVE/vuln, no `tank`; no SaaS/
 connection, no `wing`. A consult that no entity called for costs a full sub-agent run — minutes and
 real spend — to answer a question the alert never raised. Fanning out to everyone is not thoroughness,
 it is waste, and it delays the verdict for every other alert in the queue.
+
+**`wing` is summoned only by a third-party app or connection.** An Okta-native API token or Okta app
+(`okta-api-token` / `okta-app` entities) is a non-human identity in your organization's own Okta org —
+including when a vendor integration holds the token (the token's name names the integration, e.g. a
+vendor's poller hitting rate limits): it routes on the **identity** axis, and by itself never a `wing`
+consult. The behavioral question ("has this token/user actually done anything unusual?") is
+`panther`'s data-lake read; `trinity` is the consult when the identity's privilege or anomaly is
+actually contested. A user identity or an IP is never a `wing` consult either. This is not a new
+rule — it is the selector above, restated: a `wing` consult with no third-party entity to look up
+falls back to a blind inventory (every user, app, threat, webhook and connection), the single
+largest avoidable cost in the initial phase.
 
 **A sensor reporting a KNOWN outage is a coverage gap to state, not a defect to investigate.** If a
 specialist returns something like "unavailable this run (tenant API quota exhausted — known vendor
@@ -342,8 +383,14 @@ Two distinct judgments, in order:
    **why it moved** (or held). When a dollar figure sharpens the call — a confirmed risk that needs a
    business case — hand the re-score to **seraph** for a FAIR number rather than guessing.
 
-Record both judgments, with per-system citations, in the `-verdict.json` artifact (same path rule as
-STEP 1: the input alert path with `.json` replaced by `-verdict.json`).
+3. **What stays unknown.** List what no specialist could establish and why: an axis no deployed agent
+   owns, a sensor that was unavailable, a question the consult left open, a vendor fix whose
+   deployment state you could not read. Unknowns are a section of the verdict, not a footnote to the
+   severity: a re-score that rests on an unknown says so next to the number.
+
+Record both judgments, with per-system citations, and the unknowns in the `-verdict.json` artifact
+(same path rule as STEP 1: the input alert path with `.json` replaced by `-verdict.json`). The card
+carries the unknowns under their own heading.
 
 ## STEP 4 — Emit a finding (routed per the matrix)
 
@@ -352,6 +399,22 @@ Write a finding to `findings/` per the [SCHEMA](../../findings/SCHEMA.md): `agen
 elsewhere — same rule the sensors follow), `subject` = an **identifier** (alert id, principal, ARN,
 host — never a log dump), `severity` = **the re-scored severity**, and `evidence` linking the Panther
 alert URL + each specialist's system of record. Never paste raw events or PII — link, don't copy.
+
+**Type every evidence link** with the SCHEMA's [`kind`](../../findings/SCHEMA.md#evidence-kinds) so a
+reader can tell from the frontmatter why the severity is what it is:
+
+| What you are linking | `kind` |
+|---|---|
+| The Panther alert, a login, a rate-limit error, a log-source gap: an observed event that is not itself an attack | `telemetry` |
+| Panther (or `panther`'s read) showing the weakness being exercised: an exploit attempt on the endpoint, the credential used, the payload matched | `exploitation-observed` |
+| `switch` / `oracle` on whether the path is reachable; `tank` / `neo` on exploitability | `reachability` |
+| `trinity` privilege, `merovingian` / `bedrock` data sensitivity, `wing` OAuth grants, `niobe` crypto or secrets: configuration and inventory reads | `posture` |
+| The CVE record, the GHSA, a vendor security briefing, a scanner's CVE card | `vendor-advisory` |
+| The prior human FP decision (`_analyst_prior_verdict`), an accepted risk, a reviewer's ✅ | `human-verdict` |
+
+A **confirmed active** finding carries at least one `exploitation-observed` link; a **false positive**
+carries the disconfirming `posture` or `reachability` link; an **inconclusive** one carries what was
+read plus the unknowns in the body. Keymaker reads `kind` when it re-scores.
 
 Set `suggested_next` by the deterministic [population logic](../../findings/HANDOFF_PROTOCOL.md#suggested_next-population-logic) — classify → look up rows → union → drop-self → validate:
 
@@ -392,7 +455,8 @@ Every verdict produces two outputs:
    channel. Do **not** post to Slack yourself; you have no Slack tool. The card is the noise-reduction
    product — include: the **verdict**, the **re-scored severity vs the rule's declared severity**,
    **one line per involved system** (what each sensor found), the **impact / blast-radius**, the
-   **recommended action**, and links to the Panther alert + the finding. It replaces the raw-alert
+   **unknowns** (STEP 3 item 3, under their own heading), the **recommended action**, and links to
+   the Panther alert + the finding. It replaces the raw-alert
    firehose with validated signal a human can action fast.
 
    **On the card, never lump un-consulted agents into one list.** "Not consulted" covers three states
@@ -427,6 +491,16 @@ signature:
 Pick the *tightest* set that captures why it's benign: a new principal, source, resource, or action
 must NOT match (that is exactly how a look-alike **true positive still fires**). Base every value on
 fields present in the alert payload, so the consumer recomputes the same signature on the next alert.
+
+**The runtime owns the stored values.** Your block is the signal that this card offers a suppression
+and the human-readable proposal; the consumer replaces its values with the ones it extracts from the
+alert payload (`alertContext` + `p_any_*`, normalized) and signs them with a `sig_hash:` the webhook
+verifies before it stores anything. Card prose is never the key. Two consequences: write the values
+exactly as they appear in the payload (an email, an IP, an event name), not as prose
+(`uuid # user@`, a CIDR, `createtoken (loopback)`); and if the payload carries only the detection id
+(the rule has no `alert_context()`), the consumer posts "no suppression offered" instead of a block.
+Say so on the card and name the rule: the fix is an `alert_context()` on the rule in your
+detections-as-code repo, not a looser signature.
 
 #### The keypaths block (required on every FP card, alongside the signature)
 
@@ -547,6 +621,12 @@ the **questions** you dispatch in STEP 2b, answered or still open when the consu
 unconditional, so an axis the alert's entities never implicated still appears under not covered; on the card
 that is "no SaaS entity in scope, so no `wing`", not a defect, and it does not lower confidence.
 
+**Do not read a sensor to fill an axis.** Read `bedrock` only when STEP 1 implicated a data store (a bucket,
+a database, a table, a snapshot), and `wing` only when it implicated a SaaS app, an OAuth grant or a SaaS
+identity. An identity-only or network-only alert gets no Bedrock read and no Wing read: the axis goes under
+`coverage.not_covered` as not implicated and you move on. Reads made only to fill an axis are most of the
+layer's cost.
+
 ### 2. Authority and freshness
 
 | Axis | Authoritative | Context only |
@@ -562,11 +642,13 @@ made mechanical): it is carried, it never supports a claim. Your phase A hypothe
 
 ### 3. Gap-only tool use
 
-- Phase A reads sensors as today, for the entities STEP 1 implicates and nothing more. A sensor reporting a
-  KNOWN outage is one `coverage.not_covered` entry, not an investigation (STEP 2 rule).
+- Phase A reads sensors as today, for the entities STEP 1 implicates and nothing more. Writing a bundle is
+  not a reason to make a read you would not have made without one. A sensor reporting a KNOWN outage is one
+  `coverage.not_covered` entry, not an investigation (STEP 2 rule).
 - Phase B (`consolidate`) never re-runs a sensor for an axis a fresh, eligible item in the rendering already
   covers; cite the id. Re-querying Panther in phase B to confirm your own phase A read is the duplicate the
-  pilot measures.
+  pilot measures. Phase B does not open Bedrock or Wing at all unless a specialist's reply named a data store
+  or a SaaS app that phase A never saw; an axis phase A left not covered stays not covered.
 - A question still `open` in the rendering, or an axis under not covered, is a gap you state (STEP 2's
   "never imply a posture agent was consulted"), not a reason to dispatch again: a second round is a new request.
 
@@ -581,9 +663,10 @@ implicated → a question that must be `answered` with `answer_evidence`.
 
 ### 5. Insufficient evidence
 
-With an open question or an uncovered required axis the verdict is at most **inconclusive**, never a false
-positive: an FP still needs positive disconfirming evidence cited by id. List every gap on the card; never
-assume.
+With an open question, or an uncovered required axis **that STEP 1 implicated**, the verdict is at most
+**inconclusive**, never a false positive: an FP still needs positive disconfirming evidence cited by id. An
+axis the alert never implicated does not cap the verdict and is never a reason to read its sensor. List every
+gap on the card; never assume.
 
 ### 6. What you write
 
@@ -602,10 +685,18 @@ assume.
   real ids and rewrites the citations. Timestamps are UTC ending in `Z`. The runtime stamps `producer`,
   `receiver`, `bundle_id`, `hops` and `authority.principal`, so a wrong value there is harmless.
 
+  **Timestamps come from the clock and the source, never from memory.** You have no clock unless you read one:
+  run `date -u +%Y-%m-%dT%H:%M:%SZ` once before you write the bundle and use that value as `retrieved_at` on
+  every new item. `observed_at` is the source's own time for the fact (the event time, a `lastUpdated`). For a
+  configuration read with no time of its own, use the same value as `retrieved_at`. `observed_at` is never
+  later than `retrieved_at`. Convert a time with an offset to UTC; never put `Z` on a local time. A date with
+  no time is `T00:00:00Z` of that day. A guessed time is rejected as `malformed` when it lands in the future or
+  puts `retrieved_at` before `observed_at`, and that drops the whole bundle.
+
   ```json
   {"items": [{"evidence_id": "new:alert", "type": "live_observation",
               "source": {"system": "panther", "uri": "panther:alert/<id>", "revision": "updatedAt=<ts>"},
-              "observed_at": "<event ts>", "retrieved_at": "<ts you read it>",
+              "observed_at": "<event ts>", "retrieved_at": "<ts from date -u>",
               "scope": {"accounts": ["<account id>"], "resources": ["<arn or entity>"]},
               "content": {"excerpt": "<what the sensor returned, one or two lines>"},
               "authority": {"level": "authoritative", "principal": "agent:analyst", "access": "read-only",

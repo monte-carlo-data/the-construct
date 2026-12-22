@@ -26,6 +26,7 @@ Neo is not a coordinator — he is the hacker.
 /neo findings                    # read current findings
 /neo stop                        # shut down the stack
 /neo recurring                   # run the authorized standing target + auto-file findings
+/neo retest <finding>            # replay a confirmed finding's attack chain after the fix
 ```
 
 ---
@@ -53,6 +54,53 @@ lane (config review via the `aws` sub-agent, or log correlation via `panther`/`a
 forced into a template. Default target is a disposable test instance; production requires explicit
 in-conversation authorization plus a deconfliction notice, and the runner enforces
 `--prod-ok --deconflicted` on top. Request counts are never escalated to force a match.
+
+---
+
+## Retest after a fix (WORKFLOW H)
+
+A unit test proves the code changed. A retest proves the exploit stopped working. When Neo confirms a
+finding it saves the requests that proved it as a chain in `review-pentest/chains/<finding-id>.json`.
+`/neo retest <finding>` replays that chain against the same target once the fix is deployed there.
+
+```bash
+R=vuln-mgmt-attacker/retest/neo_retest.py
+python3 $R validate review-pentest/chains/<finding-id>.json     # sends nothing
+python3 $R run review-pentest/chains/<finding-id>.json          # prints the scope block and refuses
+python3 $R run review-pentest/chains/<finding-id>.json --confirm-target <host[:port]>
+```
+
+| Verdict | Exit | Meaning |
+|---|---|---|
+| `pass` | 0 | The exploit steps no longer produce their evidence and the target answered normally |
+| `fail` | 1 | Every exploit step still produced its evidence: still exploitable |
+| `inconclusive` | 2 | No answer, a precondition did not hold, or the exploit got a server error. Not a fix |
+| refused | 3 | Invalid chain, production host, or the target was not confirmed. Nothing was sent |
+
+Rules the replayer enforces:
+
+- **Scope confirmation on every run.** Without `--confirm-target` equal to the chain's host and port it
+  prints the scope block and exits 3. Neo passes the flag only after a human yes in that conversation.
+- **Never production.** Hosts under your organization's production domains are refused and no flag
+  allows them. That also refuses a staging host under those domains; a retest there goes through the
+  RoE-guarded hypothesis harness (WORKFLOW G) and its rules.
+- **Requests stay on the confirmed host.** Step paths are relative, `Host` cannot be set, redirects are
+  not followed. One request per step, one second apart, no retries.
+- **No false pass.** A chain needs a precondition step that proves the target is up and is the same
+  application. A dead target, a wrong application, a 5xx on the exploit or a missing captured value is
+  `inconclusive`.
+- **No secrets and no data kept.** Credentials in a chain are `{{capture}}` or `{{env.NAME}}`
+  placeholders. The record under `review-pentest/retests/` holds statuses, matcher results and response
+  hashes only.
+
+**Writing a chain.** Replay a new chain against the still-vulnerable target first: it must read `fail`
+before it can prove a fix.
+
+**What a pass does not say.** Only that this chain stopped working. If the fix filters the payload
+instead of removing the cause, say so on the ticket and ask for the cause to be fixed.
+
+**Not automated:** the reminder when a PR that references a finding's ticket merges is an instruction
+in the skill. Nothing starts a retest except a person asking for one.
 
 ---
 
@@ -93,6 +141,9 @@ cd vuln-mgmt-attacker
 - Never target shared infrastructure
 - All findings are unconfirmed until reviewed by a human
 - No Linear tickets or Slack posts without explicit confirmation
+- Rules of engagement travel in every PentAGI task: no denial of service, no persistence, proof of
+  access only with no data copied out, the confirmed target only. The text is `$ROE` in the skill;
+  keep it in every task description
 
 ---
 
@@ -107,6 +158,7 @@ cd vuln-mgmt-attacker
 | E — Evaluate new tool | Scores a candidate pentest tool against 7 criteria |
 | F — Auto-file | Turns confirmed findings into deduped, owner-routed Linear tickets (recurring runs) |
 | G — Validate hypothesis | Proof-or-kill one hypothesis via the RoE-guarded nuclei harness |
+| H — Retest a finding | Replays a saved attack chain after the fix: pass, fail or inconclusive |
 
 ---
 
