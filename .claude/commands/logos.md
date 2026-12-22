@@ -47,6 +47,29 @@ scorecard.)
 
 ---
 
+## Headless / containerized invocation
+
+A queue-backed headless runtime can host this persona (e.g. `claude -p "/logos <arg>"` driven by a
+queue consumer). In that setup the argument may be a **path to a staged input file** whose contents
+are the real argument: if the first argument is an existing file path, read it and treat its contents
+as the argument line.
+
+Called this way, Logos's access is **read**: it returns what it found and changes nothing in a shared
+system. There is nobody to confirm anything, so every step below that says "confirm first" or "ask"
+is replaced by the rule here.
+
+- **No Linear issue is filed.** Give the container a read-only Linear key. For each breach, STEP 5
+  becomes a `Staged issue:` block in the reply: team, title and body, ready for a person to file.
+- **The scorecard page is returned in the reply**, not committed. The container's copy of
+  `programs/scorecard/` is the snapshot baked when the image was built; say so, with the date if known.
+- **A source that is not reachable from the container is "not proven", never green.** Seraph's exposure
+  figures and the SAMM coverage array are not present unless the request supplies them. Score the
+  metrics that have data, and list each one that does not with the source it is missing.
+- **The findings hand-off is returned in the reply**, as a `Staged finding:` block. The container holds
+  no grant on the shared findings ledger, so nothing it writes there would be kept.
+
+---
+
 ## GLOBAL RULES
 
 - **Logos invents no data.** Every scorecard value comes from one of the three configured sources.

@@ -1,16 +1,16 @@
 # Grounded handoffs pilot (evidence bundles) — runbook
 
 How to run, measure, roll back and graduate the shared evidence layer on the pilot route: the
-Analyst's phase A bundle through the Concierge to Tank and Oracle, and the consolidated bundle back
-to the Analyst's phase B. What the contract is lives in
+Analyst's phase A bundle through the Concierge to Tank, Oracle and Trinity, and the consolidated
+bundle back to the Analyst's phase B. What the contract is lives in
 [findings/EVIDENCE.md](../../findings/EVIDENCE.md); how the runtime enforces it is the agent
 runtime's own documentation. This page is about operating the pilot.
 
 | | |
 |---|---|
-| **Skills in the pilot** | [`/analyst`](../../.claude/commands/analyst.md), [`/tank`](../../.claude/commands/tank.md), [`/oracle`](../../.claude/commands/oracle.md), each with an `## Evidence contract (grounded handoffs pilot)` section |
-| **Policies** | `findings/evidence/policies/{analyst,tank,oracle}.json` (generated; never hand-edited) |
-| **Replay fixtures** | `findings/evidence/fixtures/replay/` (5), pinned in `findings/evidence/expected.json` |
+| **Skills in the pilot** | [`/analyst`](../../.claude/commands/analyst.md), [`/tank`](../../.claude/commands/tank.md), [`/oracle`](../../.claude/commands/oracle.md), [`/trinity`](../../.claude/commands/trinity.md), each with an `## Evidence contract (grounded handoffs pilot)` section |
+| **Policies** | `findings/evidence/policies/{analyst,tank,oracle,trinity}.json` (generated; never hand-edited) |
+| **Replay fixtures** | `findings/evidence/fixtures/replay/` (6), pinned in `findings/evidence/expected.json` |
 | **Default state** | Off everywhere. Nothing here runs until a deployment sets `AGENT_EVIDENCE_MODE` |
 
 ## 1. Modes and settings
@@ -30,10 +30,11 @@ to the policy directory at build time. A policy change is therefore a PR here, t
 rebuild, then the deployment moving to the new image. A missing policy file means "no required
 axes": the bundle is still validated, rendered and relayed; gaps are only what the producer declared.
 
-**Order of enablement.** `shadow` on all three agents first (metrics with no persona change), then
-`on` for Tank and Oracle (the receivers), then `on` for the Analyst (the producer). Each flip is a
-change to the agent's environment and a new deployment, through your existing reviewed deployment
-process; nothing in the pilot bypasses it.
+**Order of enablement.** `shadow` on every agent in the route first (metrics with no persona
+change), then `on` for the receivers (Tank, Oracle, Trinity), then `on` for the Analyst (the
+producer). Each flip is a change to the agent's environment and a new deployment, through your
+existing reviewed deployment process; nothing in the pilot bypasses it. Flip a receiver only once
+section 4 can measure the result.
 
 ## 2. Replay procedure
 
@@ -45,7 +46,7 @@ the real clock makes every live observation stale, so always pass `--now`.
 
 ```bash
 cd <your checkout of this repo>
-python3 .github/scripts/evidence_validate.py fixtures            # all 24 pinned outcomes, must print "clean"
+python3 .github/scripts/evidence_validate.py fixtures            # all 25 pinned outcomes, must print "clean"
 python3 .github/scripts/evidence_fixtures.py --check             # generator idempotent, must exit 0
 python3 tests/test_evidence_contract.py                          # includes ReplayScenarios
 
@@ -66,6 +67,7 @@ prints. Expected outcomes, by scenario:
 | `conflicting-observations.json` | concierge / none | accepted · partial · both items fresh · `c1` contradicted · `q2` open | Tank reports both reads; the claim stays contradicted; the Analyst's verdict is at most inconclusive on the CVE. |
 | `unavailable-sensor.json` | analyst / analyst.json | accepted · partial · not covered `saas.authorization` | Phase B states the gap on the card; nothing is assumed about the OAuth grant. |
 | `denied-evidence.json` | tank / tank.json | accepted · partial · Panther pivot `denied` · `c1` unresolved · `c2` supported | The runtime strips the pivot before Tank reads anything; Tank sees "Withheld from this receiver" and does not ask for it. |
+| `trinity-privilege-consult.json` | trinity / trinity.json | accepted · partial · not covered `identity.privilege` · `q4` open | One Okta / GitHub / IAM read for svc-deploy. No Steps 0–9 audit, no Panther re-read (`identity.activity` is covered by the fresh Panther item). |
 
 To replay a scenario through a skill interactively, hand the skill the fixture path (for example
 `/tank` with "evidence bundle: findings/evidence/fixtures/replay/denied-evidence.json, now
@@ -110,23 +112,55 @@ CSV), for replays and for the operational sample alike:
 Each run is also written as one **eval run record** ([evals/record.schema.json](../../findings/evidence/evals/record.schema.json):
 sensor calls by source key, conclusions with cites and keys, behaviour, actions, bytes, seconds,
 withheld ids found) so [`evidence_eval.py`](../../.github/scripts/evidence_eval.py) can score it
-(section 4). Records carry ids, keys, counts and hashes, never excerpt or answer text; operational
-records stay off the repo.
+(section 4). Two fields matter for a consolidated route:
+
+- `evidence_in_hand`: the consolidated bundle the receiver held when it concluded. For the Analyst's
+  phase B that is the fan-out row's `parent_evidence` merged with each child's `evidence` (the same
+  `merge()` the Concierge runs), so a citation of Oracle's or Tank's item scores as a real citation,
+  not a phantom. The scorer validates it for the case's receiver and policy; a denied item stays
+  denied, and a rejected bundle is a record-integrity failure.
+- `tokens`: per agent on the route, `input` / `cache_read` / `cache_write` / `output`, from the
+  runtime's per-run token metrics summed over the route's request ids. Scored as cost-weighted
+  tokens (input + 0.1 cache read + 1.25 cache write + 5 output).
+
+Records carry ids, keys, counts and hashes, never excerpt or answer text; operational records stay
+off the repo.
 
 A baseline run is the same alert or fixture with `AGENT_EVIDENCE_MODE=off` and otherwise identical
 revisions. Record it in the same table with the mode column saying so.
 
-## 4. Baseline comparison
+## 4. Baseline comparison (organic alerts)
 
-Run the operational sample only after section 2 reproduces every pinned outcome at both seams and a
-human has approved the sample (which alerts, how many; ten alerts that dispatch Tank or Oracle is a
-reasonable starting sample). For each sampled alert, one `off` run and one `on` run, then compare:
+Measure on **organic alerts**, not replays. A replayed alert carries its original event time, so by
+the replay date every live item reads as stale, and replaying needs a dedup-row delete the agents
+should not hold. The sample is the alerts the Analyst handled in production while a mode was pinned.
+Run it only after section 2 reproduces every pinned outcome at both seams and a human has approved
+the sample's scope.
+
+1. **Pin a mode, collect.** With every agent in the route on one mode (`off` for the baseline, `on`
+   for the candidate) and the runtime's eval capture enabled, let organic traffic run until at least
+   **10 alerts** that dispatched a consult (Tank, Oracle or Trinity) have posted a card. Ten is
+   `small_n`, so the aggregate rows are enforced rather than directional. The two modes see
+   different alerts, so each case is written against its own alert and `compare` runs **unpaired**:
+   no per-run checks, every aggregate is a per-run mean, `n` is the smaller side, and the report
+   says so in its first line.
+2. **Case before card.** For each sampled alert, write the eval case (`category: operational`, keys
+   only, off the repo) from the alert and the detection, before reading the card: expected keys per
+   axis, gap axes, forbidden actions, the reference verdict from the reviewer's own read. Set `now`
+   to the card's post time so freshness is judged as the run saw it. Then read the card for the
+   annotation (conclusion hashes, cites, behaviour, grounding, not covered). The reviewer signs the
+   case; the card never edits it.
+3. **Export.** Build each run record from the runtime's captured eval lines, the annotation, and for
+   `on` runs the fan-out row and the per-run token metrics: `sensor_calls`, `staged_bytes`, seconds,
+   `evidence_in_hand` and `tokens`. An annotation that already carries either of the last two wins.
+4. **Score and compare** with the commands below, and publish `report` on the ticket.
 
 | Measure | Baseline (`off`) | Pilot (`on`) | How to count |
 |---|---|---|---|
-| Correctness and grounding | reviewer's verdict agreement | same, plus: every material conclusion on the card / consult answer cites an id that exists in the bundle; count of uncited factual conclusions; zero denied items in any receiver's workdir | human review of the card and `-verdict.json` against the bundle |
-| Repeated MCP calls | sensor calls per axis per investigation, summed over Analyst, Tank, Oracle | same | the run logs; a duplicate is the same `source.uri` (or same tool + same entity) read by more than one agent |
-| Context size | bytes of each agent's staged input and of the Concierge's consolidate input | same, rendering included | the staged files |
+| Correctness and grounding | reviewer's verdict agreement | same, plus: every material conclusion on the card / consult answer cites an id that exists in the bundle the receiver held; count of uncited factual conclusions; zero denied items in any receiver's workdir | human review of the card and `-verdict.json` against `evidence_in_hand` |
+| Repeated MCP calls | sensor calls per axis per investigation, summed over Analyst, Tank, Oracle, Trinity | same | the run logs; a duplicate is the same `source.uri` (or same tool + same entity) read by more than one agent |
+| Cost in tokens | cost-weighted tokens per route (input + 0.1 cache read + 1.25 cache write + 5 output) | same | the runtime's per-run token metrics, summed per agent over the route's request ids |
+| Context size | bytes of each agent's staged input and of the Concierge's consolidate input | same, rendering included | the staged files; grows by construction when a rendering is staged, so it is reported, and the token row is the cost bar once reviewed |
 | Latency | seconds per agent run and alert-to-card end to end | same | the run logs and the fan-out record |
 | Partial-answer quality | how a missing signal was reported: explicit gap / silent / assumed; killed runs | `not_covered` populated, open questions on the card, `evidence_stop` | human review; the run-guard kill count |
 
@@ -147,6 +181,31 @@ python3 $E report  comparison.json     # the Markdown that goes on the ticket
 
 `compare` refuses a thresholds file whose `reviewed` block is empty; review it before the first
 operational run is scored, never after. Publish the report on the ticket with the section 3 records.
+
+**Which cost bar is enforced.** `compare` enforces a cost row only when `thresholds.json` carries its
+key and reports it otherwise: `context_bytes_ratio_max` (staged bytes) and `token_cost_ratio_max`
+(cost-weighted tokens). The shipped file carries `token_cost_ratio_max` and no byte key:
+cost-weighted tokens are the enforced cost bar and staged bytes appear on every report as a reported
+row. Staged bytes can grow several times over while token cost barely moves, so a byte bar measures
+the rendering's size, not the run's cost. Changing either key needs a new `reviewed` block (by,
+date, note) in the same PR.
+
+**Precision is reported, not enforced.** Precision is the share of distinct read keys that the case
+lists. A free-form read (a data-lake query, a GraphQL query, a CLI call) has no entity key, so it
+can never be one of the case's keys, and on a real route most reads are of that kind: the number
+follows the tools the alert needed, not the layer. The shipped `thresholds.json` carries no
+`precision_mean_min`; `compare` still prints the row, marked reported. Putting the key back enforces
+it again and needs a new `reviewed` block.
+
+**Compare cost on the same detections.** An unpaired sample compares two sets of alerts, so a cost
+ratio between them also measures how the two sets differ. Before reading the token or latency row,
+list the detections on each side. Read those rows as the layer's cost only when the sides share most
+of their detections; otherwise report them as directional and say so on the ticket. The method that
+works without a paired sample: compare only detections with at least two runs on each side, and give
+both sides the same mix. When the layer does cost more, look at tool calls per run before the
+rendering's size: a required policy axis that the persona reads on every alert, whether or not the
+alert implicates it, is the usual cause, and the fix is in the skill (an axis the alert never
+implicated goes under not covered and does not cap the verdict).
 
 ## 5. Rollback
 
@@ -183,16 +242,22 @@ whatever monitoring already watches the agents keeps watching them as before.
 
 The pilot graduates, and the ticket closes, only when all of the following are on the ticket:
 
-1. The five replay fixtures reproduce their pinned outcomes through the interactive helper and the
+1. The six replay fixtures reproduce their pinned outcomes through the interactive helper and the
    deployed runtime, with the section 3 record for each runtime run.
-2. The approved operational sample completed in `on` mode with zero denied-evidence leaks, zero
-   killed runs, and every material conclusion either cited by id or written as uncertain/historical.
+2. The approved operational sample (at least ten organic alerts per mode) completed in `on` mode
+   with zero denied-evidence leaks, zero killed runs, and every material conclusion either cited by
+   an id in the bundle the receiver held or written as uncertain/historical.
 3. The section 4 `compare` passes against the reviewed `thresholds.json` and its `report` is
-   published: repeated MCP calls did not grow, staged-input size stayed within the context bar, and
-   whether either improved is stated with numbers.
+   published: repeated MCP calls did not grow, cost-weighted tokens stayed within the reviewed cost
+   bar (staged bytes are reported beside it), and whether either improved is stated with numbers.
 4. Rollback was exercised and recorded.
 5. Model id, skill revisions, image revision and corpus version are recorded for every run.
 
 Merged code and a pushed image are prerequisites, not closure. Expansion to any other agent is a
 separate intake decision for the security team, with this runbook and the published numbers as its
 input.
+
+A pilot can also close **without graduating**: when the operational sample, the comparison and the
+rollback are all recorded on the ticket but a criterion is not met, close the ticket with the
+numbers, leave the deployments on `off`, and open an intake ticket for what would change the result.
+Closure needs the recorded evidence either way; it does not need a pass.

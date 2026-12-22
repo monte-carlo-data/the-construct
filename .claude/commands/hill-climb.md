@@ -58,6 +58,26 @@ There is no target to pick — Hill-Climb always analyzes the whole ledger again
 
 ---
 
+## Headless / containerized invocation
+
+A queue-backed headless runtime can host this persona (e.g. `claude -p "/hill-climb <arg>"` driven by
+a queue consumer). In that setup the argument may be a **path to a staged input file** whose contents
+are the real argument: if the first argument is an existing file path, read it and treat its contents
+as the argument line.
+
+Called this way, Hill-Climb's access is **read**: it returns what it found and changes nothing in a
+shared system. There is nobody to confirm anything, so every step below that says "confirm first" or
+"ask" is replaced by the rule here.
+
+- **It reads the snapshot of the `findings/` ledger and the handoff matrix baked into the image**, not
+  the live ledger. Say in the reply how many findings it read and the date of the newest one, so a
+  stale snapshot is visible.
+- **Run the analyzer with `--dry-run`.** The container cannot write `review-routing/`, and should not.
+- **The proposal is returned in the reply**, not written to the repo. A person opens the PR, as always.
+- **It never edits the matrix**, headless or not.
+
+---
+
 ## The four analyses
 
 | # | Analysis | Data today | What it proposes |

@@ -25,6 +25,7 @@ Niobe audits deployed security architecture posture — cryptographic controls, 
 /niobe trust            # trust boundary review only
 /niobe SEC-1234         # load scope from Linear ticket
 /niobe store-watch      # newly public/unencrypted data-store alert
+/niobe pqc              # post-quantum inventory recheck; proposes row changes, edits nothing
 ```
 
 ---

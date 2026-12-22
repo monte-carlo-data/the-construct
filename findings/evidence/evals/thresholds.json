@@ -2,8 +2,8 @@
   "thresholds_version": 1,
   "reviewed": {
     "by": "security@your-org.com",
-    "date": "2026-10-28",
-    "note": "Reviewed and accepted as proposed, before any operational run was scored. Changing any value requires a new review (by + date) in the same PR."
+    "date": "2026-11-19",
+    "note": "Precision is reported, not enforced (no precision_mean_min): precision is the share of distinct read keys the case lists, and a free-form read (a data-lake query, a GraphQL query, a CLI call) has no entity key, so most reads on a real route cannot count toward it. The cost bar is cost-weighted tokens (token_cost_ratio_max); staged bytes (context_bytes_ratio_max) are reported, not enforced, because staged bytes can grow several times over while token cost barely moves. Changing any value requires a new review (by + date) in the same PR."
   },
   "small_n": 10,
   "per_run": {
@@ -13,8 +13,7 @@
   },
   "aggregate": {
     "recall_mean_min": 0.9,
-    "precision_mean_min": 0.75,
-    "context_bytes_ratio_max": 1.15,
+    "token_cost_ratio_max": 1.15,
     "latency_median_ratio_max": 1.2
   }
 }

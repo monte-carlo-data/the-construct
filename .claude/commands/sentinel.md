@@ -75,10 +75,18 @@ command -v grype || echo "MISSING grype"
 python3 --version
 ```
 
-- **Syft** builds the SBOM. Install pinned (match the version your SBOM-create workflow uses):
-  `curl -sSfL https://raw.githubusercontent.com/anchore/syft/main/install.sh | sh -s -- -b /usr/local/bin v1.44.0`
-- **Grype** evaluates the vuln threshold. Install pinned:
-  `curl -sSfL https://raw.githubusercontent.com/anchore/grype/main/install.sh | sh -s -- -b /usr/local/bin v0.95.0`
+- **Syft** builds the SBOM; **Grype** evaluates the vuln threshold. Install both the way the
+  reusable workflow does: the release tarball for the pinned version, verified against the SHA-256
+  in `sentinel-gate.yaml` (`defaults.syft_version` / `syft_sha256`, `grype_version` /
+  `grype_sha256`), never a vendor install script:
+
+  ```bash
+  V=1.44.0; curl -sSfL -o /tmp/syft.tgz "https://github.com/anchore/syft/releases/download/v$V/syft_${V}_linux_amd64.tar.gz" \
+    && echo "<syft_sha256 from the config>  /tmp/syft.tgz" | sha256sum -c - && tar -xzf /tmp/syft.tgz -C /usr/local/bin syft
+  ```
+
+  On macOS use the `darwin_arm64` asset and the matching line from `<tool>_<ver>_checksums.txt`
+  on the release page (the config pins the linux_amd64 checksum the runners use).
 
 If Grype cannot be installed in this environment, say so — do **not** report a PASS on the vuln check
 without it (fail-closed).
@@ -104,8 +112,9 @@ syft scan "dir:<path>" \
 
 ## STEP 3 — Run the gate engine
 
-Read the threshold/mode from `programs/secure-build/sentinel-gate.yaml` (the repo's override, else
-`defaults`), then run the engine:
+Resolve the threshold/mode from `programs/secure-build/sentinel-gate.yaml` the same way the CI
+workflow does (the repo's `repos:` entry, else `defaults`; stop if the config is unreadable rather
+than assuming a default), then run the engine:
 
 ```bash
 python3 .github/scripts/sentinel_gate.py \

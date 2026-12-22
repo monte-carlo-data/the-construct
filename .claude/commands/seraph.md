@@ -180,9 +180,11 @@ mkdir -p .seraph/reports
   resources, exploitability, and any data classification on the asset.
 
 **If a vendor name was provided:**
-- Pull the latest vendor review record from `review-vendor/` if one exists. If not, ask the
-  engineer to run your vendor-review process for that vendor first — Seraph needs a baseline
-  assessment to quantify against.
+- Pull the latest vendor review record from `review-vendor/` if one exists. If your vendor
+  register says the vendor was assessed in an external assessment tool, the assessment is there,
+  not in this repo: ask the engineer for it. If there is no review at all, ask the engineer to
+  run your vendor-review process for that vendor first — Seraph needs a baseline assessment to
+  quantify against.
 
 **If a freeform scenario was provided:**
 - Confirm back to the engineer what you understood:

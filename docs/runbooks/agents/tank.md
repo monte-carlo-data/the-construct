@@ -23,6 +23,7 @@ Named after Tank from The Matrix: born free, no implants. "I'm the operator. I l
 /tank https://app.wiz.io/issues#...     # Wiz issue URL
 /tank "yaml.load finding in the api repo"   # freeform description
 /tank sweep                             # weekly auto-triage pass (sweep mode)
+/tank VREV-123                          # review a finding awaiting confirmation (review queue)
 ```
 
 ---
@@ -91,6 +92,21 @@ recommends termination and gives the exact command for a human to run.
 4. Comment with attack vector, blast radius, fix path, recommended owner, and the **engineering agent that performs the fix** (`/roland` for a dependency bump, `/apoc` for a SAST/secret fix, `/hamann` for IaC, `/bane` for CI/CD, `/mouse` for a regression test — see [Engineering SDLC agents](../../engineering-sdlc-agents.md))
 5. Update ticket priority if severity differs from Aikido's rating
 6. Route: engineering/platform team → assign; non-engineering business owner or unknown → leave unassigned, GRC must act
+
+### Review-queue ticket (finding awaiting confirmation)
+
+For a ticket in your vulnerability review-queue team (`VREV` in the example above: findings that
+wait for review and carry no SLA), Tank answers your review checklist and proposes one verdict:
+
+1. **Confirmed**: verdict appended to the description, move to the vulnerability team with the reassessed
+   priority and a due date counted from today
+2. **Not applicable**: verdict appended to the description, `Exclusion (Won't Fix)` in the review queue,
+   suppress in Aikido
+3. **Duplicate**: mark duplicate of the ticket that carries the finding
+4. **Inconclusive**: move to the vulnerability team at the scanner's severity
+
+Tank never lowers or closes a finding under exploitation, and never drafts a fix from a
+review-queue ticket.
 
 ### Exception requested
 1. Collect: assigned engineer, committed remediation date, reason

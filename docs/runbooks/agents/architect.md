@@ -99,6 +99,11 @@ Configure at: **Settings > Secrets and variables > Actions**
 
 Questions with <70% confidence are suppressed from the PR comment. Full list is in `pr_review_output.json`.
 
+The run also uploads `pr_review_architecture.drawio`. The skill downloads it, brings it to your
+architecture diagram convention (trust zones, one consistent palette, a mechanism label on every
+connection), exports it at 2× and looks at it, then commits it next to the review or attaches the
+PNG to the PR thread or ticket.
+
 Never treat a label, tag, or Security approval on the PR as the merge unblock — Security does not sign off; the reviewing team owns the merge decision with the findings in hand. The Linear ticket is the intake path for any verdict above `Not Required`.
 
 ### Deploy-surface awareness (optional)

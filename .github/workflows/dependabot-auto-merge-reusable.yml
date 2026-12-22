@@ -20,9 +20,8 @@
 #   * The only credential is GITHUB_TOKEN with the `permissions` below. Dependabot-triggered
 #     runs cannot read repository secrets, and this workflow needs none. No agent, bot, or
 #     shared service gains a GitHub write (the no-agent-writes rule).
-#   * The policy is a verbatim copy of .github/scripts/dependabot_automerge_policy.py
-#     (a Dependabot run can't check out this internal repo to fetch it);
-#     tests/test_dependabot_automerge_policy.py fails if the two drift.
+#   * The policy script is carried inline in a heredoc: a Dependabot run cannot check out
+#     another repo to fetch it.
 #
 # Caller: .github/workflows/dependabot-auto-merge.yml in this repo (uses: ./.github/workflows/...).
 name: dependabot auto-merge (reusable)
@@ -68,6 +67,14 @@ on:
       release-label:
         type: string
         default: "automerge:approved"
+      wheel-lock-file:
+        description: "Interpreter-minor rule: the caller's lock file at the base branch the wheel check reads (missing file = check skipped, hold stands)"
+        type: string
+        default: uv.lock
+      lane-repo:
+        description: "owner/repo that hosts this lane's `*-reusable.yml` workflows, when callers in other repos pin them by commit SHA. Turns on the lane-repin and pin-pair rules. Empty (a vendored copy called locally) = both rules off"
+        type: string
+        default: ""
     outputs:
       action:
         description: "arm | hold (policy route only)"
@@ -107,6 +114,7 @@ jobs:
       PR_NUMBER: ${{ github.event.pull_request.number }}
       PR_URL: ${{ github.event.pull_request.html_url }}
       BASE: ${{ github.event.pull_request.base.ref || github.event.repository.default_branch }}
+      LANE_REPO: ${{ inputs.lane-repo }}
     steps:
       - name: Route
         id: route
@@ -133,7 +141,7 @@ jobs:
         # Both arm sites (policy and release) go through this. `gh pr merge --auto` merges
         # at once when the PR is already green; if a sibling PR lands in that same second
         # GitHub answers "Base branch was modified" and a plain call under `set -e` kills the
-        # step before anything is armed (system-health#186, 2026-11-02). Retry a few times,
+        # step before anything is armed. Retry a few times,
         # and treat a PR GitHub merged meanwhile as success.
         if: steps.route.outputs.lane != 'none'
         run: |
@@ -159,7 +167,7 @@ jobs:
           SH
 
       - name: Write policy script
-        # Verbatim copy of .github/scripts/dependabot_automerge_policy.py (see header).
+        # Carried inline (see header).
         if: steps.route.outputs.lane != 'none'
         run: |
           cat > "$RUNNER_TEMP/policy.py" <<'PY'
@@ -168,24 +176,26 @@ jobs:
 
           The decision logic behind .github/workflows/dependabot-auto-merge-reusable.yml.
           The workflow runs on Dependabot-triggered `pull_request` events, which cannot
-          read repository secrets and cannot check out a sibling internal repo, so the
-          workflow carries a verbatim copy of this file in a heredoc. tests/
-          test_dependabot_automerge_policy.py asserts the two copies are identical; edit
-          this file, then paste it into the workflow step "Write policy script".
+          read repository secrets and cannot check out another repo, so the workflow
+          carries this script in a heredoc (step "Write policy script").
 
           Stdlib only. Every subcommand reads env vars (and JSON on stdin where noted)
           and writes `key=value` lines to $GITHUB_OUTPUT, or stdout when unset.
 
             decide     UPDATE_TYPE DEPENDENCY_NAMES ALLOWED_TYPES HOLD_DEPENDENCIES [ECOSYSTEM MAJOR_ECOSYSTEMS]
-                       -> action (arm|hold), rule, reason
-            infer      stdin: gh pr diff;  (range bumps, where fetch-metadata has no update-type)
-                       -> update_type (version-update:semver-<level> or empty), reason
+                       [PAIR_OK PAIR_REASON] -> action (arm|hold), rule, reason
+            pair-check stdin: {"diff": gh pr diff, "head_files": {path: file content at the PR head}};
+                       LANE_REPO -> pair_ok (true|false), pair_reason
+            infer      stdin: gh pr diff;  LANE_REPO  (range bumps, where fetch-metadata has no update-type)
+                       -> update_type (version-update:semver-<level>, version-update:lane-repin, or empty), reason
             preflight  stdin: GET /repos/{r}/rules/branches/{b};  AUTO_MERGE_ALLOWED
                        -> preflight_ok, preflight_reason, checks
             release    SENDER_TYPE SENDER_PERMISSION PR_AUTHOR
                        -> release_ok, reason
             sweep      stdin: gh pr list --json ...;  STALE_DAYS REVIEW_LABEL [NOW]
                        -> actions (one-line JSON list), count
+            wheel-check  stdin: {"diff": gh pr diff, "lock": the caller's lock file at base};
+                        LOCK_FILE -> interpreter, wheel_ok, blockers, checked, reason
             deploy-needed  stdin: {"merged": gh pr list --state merged --json number,mergedAt,mergeCommit,
                                   "runs": gh run list -w <deploy> --json createdAt,headSha,status,conclusion};
                                   HEAD_SHA
@@ -198,6 +208,21 @@ jobs:
               PR's package ecosystem is in the caller's MAJOR_ECOSYSTEMS (meant for github-actions)
             * a dependency matching any HOLD_DEPENDENCIES glob is `hold`
             * an unrecognised update type is `hold` (fail closed)
+            * with LANE_REPO set (the repo that hosts the lane's reusable workflows): a diff whose
+              only changes re-pin a LANE_REPO `*-reusable.yml` from one full 40-hex commit SHA to
+              another arms as `lane-repin`; anything else in the diff, or any ref that is not a
+              40-hex commit id, still holds
+            * with LANE_REPO set: a Dependabot PR that moves a LANE_REPO `uses:` pin in a caller
+              workflow file which also passes a `security-ref:` input holds as `pin-pair-split`,
+              before every other rule: Dependabot moves only the paired `uses:` pin, never the ref
+              beside it, so the change is a split that leaves the caller running a scripts tree
+              from a different commit than the workflow. The lane-repin shape cannot see it,
+              because the untouched ref line never appears in the diff. A changed workflow file
+              missing from pair-check's head_files input also holds — fail closed
+            * a docker minor bump of the `python` base image holds as `interpreter-minor`: an
+              interpreter minor is a wheel-compat event, not a semver minor, so the rung cannot
+              arm it; the wheel-check subcommand tells a human which lock packages lack wheels
+              for the new interpreter
             * preflight refuses unless the base branch has >=1 required status check
               AND the repo allows auto-merge
             * a release label counts only from a User with write/maintain/admin access
@@ -209,11 +234,18 @@ jobs:
           import os
           import re
           import sys
+          import urllib.request
           from dataclasses import dataclass
           from datetime import datetime, timezone
 
           SEMVER_PREFIX = "version-update:semver-"
           SEMVER_LEVELS = ("patch", "minor", "major")
+          LANE_REPIN_TYPE = "version-update:lane-repin"
+          # owner/repo hosting the lane's reusable workflows; empty turns lane-repin and pin-pair off.
+          LANE_REPO = os.environ.get("LANE_REPO", "").strip()
+          if LANE_REPO and not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", LANE_REPO):
+              LANE_REPO = ""  # not an owner/repo name: treat as unset, so nothing arms on it
+          LANE_REF_INPUT = "security-ref"  # the caller input that names the scripts commit beside a pin
           DEPENDABOT = "dependabot[bot]"
           WRITE_ROLES = {"admin", "maintain", "write"}
           FAILED_STATES = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -247,11 +279,22 @@ jobs:
 
 
           def decide(update_type: str, dependency_names: str, allowed_types: str, hold_dependencies: str,
-                     ecosystem: str = "", major_ecosystems: str = "") -> Decision:
+                     ecosystem: str = "", major_ecosystems: str = "",
+                     pair_ok: str = "true", pair_reason: str = "") -> Decision:
+              # The pin-pair guard runs before every other rule — including lane-repin,
+              # hold-dependency and majors — because a split rides along inside a PR that any of
+              # them would arm (a split is lane-repin-shaped; a grouped action bump with a real
+              # semver level would arm on that level). pair-check reads the changed workflow
+              # files at the PR head; a file it could not fetch holds here too (fail closed).
+              if (pair_ok or "true").lower() != "true":
+                  return Decision("hold", "pin-pair-split",
+                                  pair_reason or "pair-check failed: the diff touches a caller workflow "
+                                  f"file that passes {LANE_REF_INPUT}:, or one that could not be verified; "
+                                  f"bump the uses: pin and its {LANE_REF_INPUT}: together by hand")
               deps = _split_csv(dependency_names)
               allowed = {t.lower() for t in _split_csv(allowed_types)}
               allowed.discard("major")  # FR-005: majors always wait for a human ...
-              # ... except in an ecosystem the caller names explicitly (2026-11-02: github-actions,
+              # ... except in an ecosystem the caller names explicitly (github-actions,
               # where a major is a runtime bump that CI either passes or fails; the required checks
               # still gate the merge). A Python or npm major breaks code without failing tests.
               major_ok = {_ecosystem(e) for e in _split_csv(major_ecosystems)}
@@ -263,9 +306,36 @@ jobs:
                           return Decision("hold", "hold-dependency", f"{dep} matches hold pattern {pat!r}")
 
               update_type = (update_type or "").strip()
+              if update_type == LANE_REPIN_TYPE:
+                  # A SHA re-pin of the lane's own reusable workflows. infer_lane_repin
+                  # classifies the diff only when every changed line moves a LANE_REPO
+                  # *-reusable.yml pin from one full 40-hex commit SHA to another and
+                  # the diff touches nothing else. That a Dependabot-triggered run cannot verify
+                  # the new SHA is on the lane repo's default branch itself (the caller's GITHUB_TOKEN
+                  # may not read a private sibling repo, and such runs have no secrets) is acceptable
+                  # because the Route step only processes PRs authored by dependabot[bot], and
+                  # Dependabot resolves a SHA pin from the target repo's default branch, never a
+                  # branch/tag ref or a fork. Structural safety is infer_lane_repin's job.
+                  return Decision("arm", "lane-repin",
+                                  "re-pin of a lane reusable workflow to a newer commit SHA; the diff touches nothing else")
               if not update_type.startswith(SEMVER_PREFIX):
                   return Decision("hold", "unknown-update-type", f"update type {update_type!r} is not a semver update")
               level = update_type[len(SEMVER_PREFIX):]
+              if level == "minor" and _ecosystem(ecosystem) == "docker" and deps \
+                      and any(re.fullmatch(r"python(?::.*)?", d) for d in deps):
+                  # A python base-image minor (python:3.14-slim -> 3.15-slim) armed as
+                  # minor-allowed builds red when the locked versions of compiled-extension
+                  # packages publish no wheel for the new interpreter and the slim image
+                  # has no compiler. An interpreter minor changes the ABI the image must satisfy,
+                  # not the API surface of a dependency. `any`, not `all`: a Dockerfile with two
+                  # FROM lines (a python base image plus a build stage) ships one
+                  # Dependabot PR whose other bumps are patches — the python minor still makes it
+                  # a wheel-compat event. Docker patch bumps (3.15.0 -> 3.15.1) and majors keep
+                  # the other rules; this fires before the allowed-types check so a patch-minor
+                  # rung cannot arm it. The wheel-check step turns the hold into a blocker list.
+                  return Decision("hold", "interpreter-minor",
+                                  f"{', '.join(deps)}: interpreter minor bump — a wheel-compat event, not a semver minor; "
+                                  "the wheel check on this PR names the lock packages that need one")
               if level == "major":
                   eco = _ecosystem(ecosystem)
                   if not eco or eco not in major_ok:
@@ -283,8 +353,8 @@ jobs:
 
           # Range bumps ("permit the latest version": `anthropic>=1.15.0` -> `>=2.3.0`) and
           # grouped requirement bumps carry no update-type in Dependabot's commit metadata,
-          # so fetch-metadata returns nothing and decide() holds them as unknown (matrix-agent#42,
-          # 2026-11-02). The diff still says exactly what changed. infer_update_type reads pip
+          # so fetch-metadata returns nothing and decide() holds them as unknown.
+          # The diff still says exactly what changed. infer_update_type reads pip
           # requirement files out of a unified diff and returns the highest semver level across
           # every changed requirement, or "" (hold) the moment anything is not understood: a
           # non-requirements file, a line that is not `name op version`, a dependency added or
@@ -317,8 +387,67 @@ jobs:
               return "patch"
 
 
+          _WORKFLOW_FILE_RE = re.compile(r"^(?:.*/)?\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$")
+          _LANE_PIN_RE = re.compile(
+              r"^uses:\s*" + re.escape(LANE_REPO) + r"/\.github/workflows/"
+              r"(?P<wf>[A-Za-z0-9._-]+)-reusable\.yml@(?P<sha>[0-9a-f]{40})(?P<rest>\s+(?:#.*)?)?$"
+          )
+
+
+          def infer_lane_repin(diff: str) -> tuple[str, str]:
+              """(LANE_REPIN_TYPE, reason) when the ONLY thing the diff does is move `uses:` pins of
+              LANE_REPO reusable workflows from one full 40-hex commit SHA to another; ("", why-not)
+              otherwise, so infer_update_type falls through and holds (fail closed). Off when
+              LANE_REPO is unset.
+
+              Without this rule these PRs hold as unknown-update-type (a SHA pin has no semver
+              level), so a human approves a no-op PR in every caller each time the lane repo's
+              default branch moves. Strictly structural: every
+              changed file must be a workflow file, every changed line must be a LANE_REPO
+              `*-reusable.yml` pin, each -/+ pair must name the same workflow and differ only in the
+              SHA (a trailing `#` comment may differ — it is provenance, not behaviour), and the sides
+              must pair one-to-one. Anything else is not this rule's business."""
+              if not LANE_REPO:
+                  return "", "no lane repo configured; the lane-repin rule is off"
+              files: dict[str, dict[str, list[str]]] = {}
+              current = ""
+              for raw in (diff or "").splitlines():
+                  if raw.startswith("diff --git "):
+                      current = raw.split(" b/", 1)[1].strip() if " b/" in raw else ""
+                      if not current or not _WORKFLOW_FILE_RE.match(current):
+                          return "", f"{current or 'diff header'} is not a GitHub workflow file"
+                      files.setdefault(current, {"-": [], "+": []})
+                      continue
+                  if raw.startswith(("--- ", "+++ ", "@@")) or not raw or raw[0] not in "+-":
+                      continue
+                  if not current:
+                      return "", "diff has changed lines before any file header"
+                  files[current][raw[0]].append(raw[1:].strip())
+              moves: list[tuple[str, str, str]] = []
+              for path, sides in files.items():
+                  if len(sides["-"]) != len(sides["+"]) or not sides["-"]:
+                      return "", f"{path}: changed lines do not pair up as pin moves"
+                  for old, new in zip(sides["-"], sides["+"]):
+                      o, n = _LANE_PIN_RE.match(old), _LANE_PIN_RE.match(new)
+                      if not o or not n:
+                          return "", f"{path}: changed line is not a lane reusable-workflow pin"
+                      if o.group("wf") != n.group("wf"):
+                          return "", f"{path}: a -/+ pair pins two different workflows"
+                      if o.group("sha") == n.group("sha"):
+                          return "", f"{path}: a pin did not move"
+                      moves.append((o.group("wf"), o.group("sha")[:8], n.group("sha")[:8]))
+              if not moves:
+                  return "", "no pin moved"
+              detail = "; ".join(f"{wf} {a}… -> {b}…" for wf, a, b in moves)
+              return LANE_REPIN_TYPE, f"lane re-pin ({detail}); every changed line is a lane SHA bump and the diff touches nothing else"
+
+
           def infer_update_type(diff: str) -> tuple[str, str]:
-              """(update_type, reason) from a unified diff of pip requirement files; ("", why) to hold."""
+              """(update_type, reason) from a unified diff: a lane re-pin first, else the
+              highest semver level across changed pip requirement lines. ("", why) to hold."""
+              update_type, reason = infer_lane_repin(diff)
+              if update_type:
+                  return update_type, reason
               files: dict[str, dict[str, dict[str, str]]] = {}
               current = ""
               for raw in (diff or "").splitlines():
@@ -356,6 +485,186 @@ jobs:
               top = max(levels.values(), key=SEMVER_LEVELS.index)
               detail = ", ".join(f"{n} {lvl}" for n, lvl in sorted(levels.items()))
               return SEMVER_PREFIX + top, f"inferred from the diff ({detail})"
+
+
+          # ---- pin-pair guard --------------------------------------------------------------------------
+          # A caller may pin two things that must move together: the `uses: …@<sha>` line that calls
+          # a LANE_REPO reusable workflow and the `security-ref: <sha>` input beside it, which
+          # names the LANE_REPO scripts commit the caller checks out. Dependabot bumps only the
+          # first. A split leaves the caller running a scripts tree from a different commit than
+          # the workflow — stale at best, missing a file the workflow needs at worst — and it is
+          # invisible to the diff: the untouched ref line never appears in
+          # it, which is exactly the shape the lane-repin rule arms. The guard therefore reads
+          # the changed workflow files at the PR *head* (the workflow fetches them with the run's
+          # GITHUB_TOKEN, which can read the caller's own repo even on a Dependabot-triggered
+          # event) and holds when a changed workflow file passes a `security-ref:` input AND its
+          # diff adds or removes a LANE_REPO `uses:` line. No SHA comparison is needed: Dependabot
+          # never edits the ref line, so a moved lane pin in a paired file is a split by
+          # construction. A paired file whose diff moves only some other action leaves the pair
+          # intact and passes. Off when LANE_REPO is unset: there is no pair to split.
+
+          _LANE_REF_RE = re.compile(r"^\s*" + re.escape(LANE_REF_INPUT) + r":\s*\S+", re.M)
+
+
+          def _changed_workflow_files(diff: str) -> list[str]:
+              out: list[str] = []
+              for raw in (diff or "").splitlines():
+                  if raw.startswith("diff --git "):
+                      path = raw.split(" b/", 1)[1].strip() if " b/" in raw else ""
+                      if path and _WORKFLOW_FILE_RE.match(path) and path not in out:
+                          out.append(path)
+              return out
+
+
+          _LANE_USES_MOVE_RE = re.compile(r"^[+-]\s*(?:-\s*)?uses:\s*" + re.escape(LANE_REPO) + "/", re.M)
+
+
+          def _moves_lane_pin(diff: str, path: str) -> bool:
+              """True when `path`'s section of the diff adds or removes a LANE_REPO `uses:` line.
+              A paired file whose diff only moves some other action leaves the pair intact.
+              Unparseable means True (fail closed)."""
+              section: list[str] | None = None
+              for raw in (diff or "").splitlines():
+                  if raw.startswith("diff --git "):
+                      if section is not None:
+                          break
+                      if raw.endswith(" b/" + path):
+                          section = []
+                  elif section is not None:
+                      section.append(raw)
+              if section is None:
+                  return True
+              return bool(_LANE_USES_MOVE_RE.search("\n".join(section)))
+
+
+          def pair_check(diff: str, head_files: dict[str, str]) -> tuple[bool, str]:
+              """(ok, reason) for a Dependabot PR against the pin-pair rule.
+              Fails — never passes — when a changed workflow file passes `security-ref:` and its
+              diff moves a LANE_REPO `uses:` pin, or one cannot be read at the PR head (fail closed).
+              Passes without looking when LANE_REPO is unset."""
+              if not LANE_REPO:
+                  return True, "no lane repo configured; the pin-pair rule is off"
+              changed = _changed_workflow_files(diff)
+              if not changed:
+                  return True, "diff touches no GitHub workflow file; the pin pair is not in play"
+              missing = [p for p in changed if p not in head_files]
+              if missing:
+                  detail = ", ".join(missing)
+                  return False, (f"could not read {detail} at the PR head to verify the lane "
+                                 "pin pair — fail closed")
+              paired = [p for p in changed
+                        if _LANE_REF_RE.search(head_files[p]) and _moves_lane_pin(diff, p)]
+              if paired:
+                  detail = ", ".join(paired)
+                  return False, (f"the diff changes {detail}, which passes a `{LANE_REF_INPUT}:` input "
+                                 "beside its `uses:` pin; Dependabot moves only the pin, never the ref, "
+                                 "so this splits the pair the caller runs on. Bump the "
+                                 f"`uses:` pin and `{LANE_REF_INPUT}:` together by hand")
+              return True, f"changed workflow file(s) leave the lane pin pair intact: {', '.join(changed)}"
+
+
+          # ---- interpreter-minor wheel check ---------------------------------------------------------
+          # A python base-image minor bump changes the ABI the image must satisfy. The wheel check
+          # asks PyPI, for every package in the caller's lock, whether the release the lock pins
+          # ships a wheel that installs on the new interpreter: a `py3-none-any` file (pure Python),
+          # a `cp3<minor>` file for the new interpreter, or an `abi3` file built at or below it.
+          # A release with no wheel files at all is skipped: it ships nothing compiled (that is how
+          # a pure-Python sdist-only release looks; the red-build safety net below catches a miss).
+          # Everything uncertain is a blocker — fail closed. A missed blocker is self-correcting:
+          # the merge only arms behind required checks, and a build that must compile inside a
+          # compiler-less slim image goes red, so nothing merges on a wrong all-clear.
+
+          _FROM_RE = re.compile(r"^\+FROM python:(?P<v>\d+\.\d+)(?:[-. \"']|$)", re.M)
+
+
+          def interpreter_from_diff(diff: str) -> tuple[str, str]:
+              """(version, reason) of the interpreter a docker PR moves TO — the distinct version
+              across every added `FROM python:<X.Y>` line; ("", why) when there is none or they
+              disagree (a wheel check on a split bump would lie about the target)."""
+              added = sorted(set(_FROM_RE.findall(diff or "")))
+              if not added:
+                  return "", "no added `FROM python:` line in the diff"
+              if len(added) > 1:
+                  return "", "the Dockerfiles move to more than one interpreter: " + ", ".join(added)
+              return added[0], f"all added FROM lines agree on {added[0]}"
+
+
+          def parse_uv_lock(text: str) -> list[tuple[str, str]]:
+              """(name, version) pairs from a uv.lock, in file order, deduped. Only the first
+              `version =` after each `name =` counts, so metadata blocks cannot poison it."""
+              out: list[tuple[str, str]] = []
+              seen: set[tuple[str, str]] = set()
+              name = ""
+              for raw in (text or "").splitlines():
+                  line = raw.strip()
+                  if line.startswith("name = "):
+                      name = line.split("=", 1)[1].strip().strip('"')
+                  elif line.startswith("version = ") and name:
+                      version = line.split("=", 1)[1].strip().strip('"')
+                      if (name, version) not in seen:
+                          seen.add((name, version))
+                          out.append((name, version))
+                      name = ""
+              return out
+
+
+          def _wheel_compatible(filename: str, minor: int) -> bool:
+              """Does a wheel filename's python/abi tags install on CPython 3.<minor>? Platform
+              tags are not judged — the file list carries every platform; picking one is uv's
+              job, and a wrong platform pick still goes red in the image build."""
+              if not filename.endswith(".whl"):
+                  return False
+              parts = filename[:-4].split("-")  # dist-version[-build]-python-abi-platform
+              if len(parts) < 3:
+                  return False
+              py, abi = parts[-3], parts[-2]
+              if py == "py3":
+                  return True
+              if py.startswith("cp3") and py[3:].isdigit():
+                  tag = int(py[3:])
+                  return tag <= minor if abi == "abi3" else tag == minor
+              return False
+
+
+          def _pypi_files(name: str, version: str, timeout: float = 15.0) -> list[dict]:
+              """The file list of one PyPI release. Raises on 404 (unknown package/version) and
+              network errors; the caller turns that into a blocker, never an all-clear."""
+              with urllib.request.urlopen(f"https://pypi.org/pypi/{name}/{version}/json", timeout=timeout) as resp:
+                  return json.load(resp).get("urls") or []
+
+
+          def wheel_check(interpreter: str, lock: str, lock_file: str, fetch=_pypi_files) -> tuple[bool, list[str], int, str]:
+              """(ok, blockers, checked, reason). `interpreter` is the target python minor ("3.15");
+              `lock` the caller's lock file content at the base branch (empty = could not read)."""
+              if not interpreter or not re.fullmatch(r"3\.\d+", interpreter):
+                  return False, [], 0, f"wheel check cannot run: the new interpreter is unknown ({interpreter!r}); hold stands"
+              minor = int(interpreter.split(".")[1])
+              if not (lock or "").strip():
+                  return False, [], 0, (f"no readable `{lock_file}` on the base branch; wheel check skipped — "
+                                        "hold stands")
+              blockers: list[str] = []
+              checked = 0
+              for name, version in parse_uv_lock(lock):
+                  try:
+                      files = fetch(name, version)
+                  except Exception as exc:  # noqa: BLE001 - an unreadable package is a blocker, never an all-clear
+                      blockers.append(f"{name}=={version} (PyPI: {exc})")
+                      continue
+                  filenames = [f.get("filename", "") for f in files]
+                  if not any(fn.endswith(".whl") for fn in filenames):
+                      continue  # ships no wheels at all: nothing compiled to mismatch
+                  checked += 1
+                  if not any(_wheel_compatible(fn, minor) for fn in filenames):
+                      blockers.append(f"{name}=={version}")
+              if not blockers:
+                  return True, [], checked, (f"interpreter {interpreter}: every compiled-extension package in `{lock_file}` ships a "
+                                            f"cp3{minor}-compatible wheel ({checked} checked). Supersede with one combined PR — "
+                                            "bump the lock's extension packages and move every Dockerfile together — then close "
+                                            "the Dependabot PR(s).")
+              head = ", ".join(blockers[:8]) + (f" and {len(blockers) - 8} more" if len(blockers) > 8 else "")
+              return False, blockers, checked, (f"interpreter {interpreter}: {len(blockers)} package(s) in `{lock_file}` ship no "
+                                                f"cp3{minor} wheel at the locked versions — the slim image has no compiler, so "
+                                                f"the build goes red: {head}. Hold until wheels publish.")
 
 
           def required_checks(rules: list[dict]) -> list[str]:
@@ -421,8 +730,8 @@ jobs:
 
           # GitHub runs no `on: push` workflow for a merge made under GITHUB_TOKEN, and the lane
           # arms auto-merge under GITHUB_TOKEN, so a Dependabot merge in a repo that deploys on
-          # push never deployed until a human pushed next (system-health, 2026-11-02: five merges,
-          # zero deploy runs). `workflow_dispatch` always creates a run, so the lane dispatches the
+          # push never deployed until a human pushed next.
+          # `workflow_dispatch` always creates a run, so the lane dispatches the
           # deploy workflow itself: right after a merge it saw land, and from the daily sweep for
           # merges that landed later. deploy_needed is the sweep's rule.
           def deploy_needed(merged: list[dict], runs: list[dict], head_sha: str) -> tuple[bool, str]:
@@ -484,15 +793,45 @@ jobs:
               cmd = argv[1] if len(argv) > 1 else ""
               if cmd == "decide":
                   d = decide(_env("UPDATE_TYPE"), _env("DEPENDENCY_NAMES"), _env("ALLOWED_TYPES", "patch,minor"),
-                             _env("HOLD_DEPENDENCIES"), _env("ECOSYSTEM"), _env("MAJOR_ECOSYSTEMS"))
+                             _env("HOLD_DEPENDENCIES"), _env("ECOSYSTEM"), _env("MAJOR_ECOSYSTEMS"),
+                             _env("PAIR_OK", "true"), _env("PAIR_REASON"))
                   _emit("action", d.action)
                   _emit("rule", d.rule)
                   _emit("reason", d.reason)
+                  return 0
+              if cmd == "pair-check":
+                  # Run on the policy route before decide(). stdin carries the PR diff and
+                  # the content of every changed .github/workflows/*.yml at the PR head; a file the
+                  # caller could not fetch is simply absent, which pair_check holds (fail closed).
+                  data = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+                  ok, reason = pair_check(data.get("diff") or "", data.get("head_files") or {})
+                  _emit("pair_ok", "true" if ok else "false")
+                  _emit("pair_reason", reason)
                   return 0
               if cmd == "infer":
                   diff = sys.stdin.read() if not sys.stdin.isatty() else ""
                   update_type, reason = infer_update_type(diff)
                   _emit("update_type", update_type)
+                  _emit("reason", reason)
+                  return 0
+              if cmd == "wheel-check":
+                  # Run for rule `interpreter-minor`. stdin carries the PR diff (to
+                  # learn the target interpreter) and the caller's lock file at the base branch.
+                  data = json.load(sys.stdin) if not sys.stdin.isatty() else {}
+                  interpreter, why = interpreter_from_diff(data.get("diff") or "")
+                  if not interpreter:
+                      _emit("interpreter", "")
+                      _emit("wheel_ok", "false")
+                      _emit("blockers", "")
+                      _emit("checked", "0")
+                      _emit("reason", f"wheel check skipped: {why}")
+                      return 0
+                  ok, blockers, checked, reason = wheel_check(interpreter, data.get("lock") or "",
+                                                              _env("LOCK_FILE", "uv.lock"))
+                  _emit("interpreter", interpreter)
+                  _emit("wheel_ok", "true" if ok else "false")
+                  _emit("blockers", ",".join(blockers))
+                  _emit("checked", str(checked))
                   _emit("reason", reason)
                   return 0
               if cmd == "preflight":
@@ -558,12 +897,44 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       # Range bumps and grouped requirement bumps carry no update-type in Dependabot's
-      # metadata (matrix-agent#42, 2026-11-02); the diff still says what changed. The
+      # metadata; the diff still says what changed. The
       # policy reads pip requirement lines only and holds the moment it cannot read one.
       - name: Infer the update type from the diff
         id: infer
         if: steps.route.outputs.lane == 'policy' && steps.md.outputs.update-type == ''
         run: gh pr diff "$PR_URL" | python3 "$RUNNER_TEMP/policy.py" infer
+
+      # The pin-pair guard, before every rule. Runs only when the caller names a
+      # `lane-repo`. A caller may pin its `uses: …@<sha>` of a lane reusable workflow
+      # together with a `security-ref: <sha>` input beside it; Dependabot moves only the
+      # first, so a Dependabot move of the pin in a paired workflow file is a split, and
+      # the untouched ref line never shows in the diff. The head files are
+      # read from this repo itself (GITHUB_TOKEN reads the caller even on a
+      # Dependabot-triggered event); a fetch that fails omits the file, which
+      # pair_check holds — fail closed. Lone pins (no security-ref) still arm as
+      # lane-repin.
+      - name: Pin-pair guard
+        id: pair
+        if: steps.route.outputs.lane == 'policy' && inputs.lane-repo != ''
+        run: |
+          gh pr diff "$PR_URL" > "$RUNNER_TEMP/pr.diff"
+          HEAD_SHA=$(gh pr view "$PR_URL" --json headRefOid --jq .headRefOid)
+          DIFF_FILE="$RUNNER_TEMP/pr.diff" REPO="$REPO" HEAD_SHA="$HEAD_SHA" python3 - <<'PY' > "$RUNNER_TEMP/pair_in.json"
+          import base64, json, os, re, subprocess, sys
+          diff = open(os.environ["DIFF_FILE"]).read()
+          heads = {}
+          for path in sorted(set(re.findall(r"^diff --git a/(\S+) b/", diff, re.M))):
+              if not re.match(r"(?:.*/)?\.github/workflows/[A-Za-z0-9._-]+\.ya?ml$", path):
+                  continue
+              blob = subprocess.run(
+                  ["gh", "api", f"repos/{os.environ['REPO']}/contents/{path}?ref={os.environ['HEAD_SHA']}",
+                   "--jq", ".content"],
+                  capture_output=True, text=True)
+              if blob.returncode == 0:
+                  heads[path] = base64.b64decode(blob.stdout).decode(errors="replace")
+          json.dump({"diff": diff, "head_files": heads}, sys.stdout)
+          PY
+          python3 "$RUNNER_TEMP/policy.py" pair-check < "$RUNNER_TEMP/pair_in.json"
 
       - name: Decide
         id: decide
@@ -575,9 +946,35 @@ jobs:
           HOLD_DEPENDENCIES: ${{ inputs.hold-dependencies }}
           ECOSYSTEM: ${{ steps.md.outputs.package-ecosystem }}
           MAJOR_ECOSYSTEMS: ${{ inputs.major-ecosystems }}
+          PAIR_OK: ${{ steps.pair.outputs.pair_ok || 'true' }}
+          PAIR_REASON: ${{ steps.pair.outputs.pair_reason }}
         run: |
           echo "ecosystem=${ECOSYSTEM:-?} update_type=${UPDATE_TYPE:-?} deps=${DEPENDENCY_NAMES:-?}"
           python3 "$RUNNER_TEMP/policy.py" decide
+
+      # The interpreter-minor rung. The wheel check runs in shadow and live
+      # alike: it reads PyPI and the caller's own base branch and nothing else, and its
+      # reason replaces the decision comment's hold reason — the blocker list a human
+      # needs, or the all-clear plus the combined-PR recipe. The PR stays held either
+      # way; arming is impossible for this rule by construction (decide() holds it).
+      - name: Wheel check (interpreter minor)
+        id: wheel
+        if: steps.route.outputs.lane == 'policy' && steps.decide.outputs.rule == 'interpreter-minor'
+        env:
+          LOCK_FILE: ${{ inputs.wheel-lock-file }}
+        run: |
+          gh pr diff "$PR_URL" > "$RUNNER_TEMP/pr.diff"
+          if gh api "repos/$REPO/contents/$LOCK_FILE?ref=$BASE" --jq .content | base64 -d > "$RUNNER_TEMP/lock" 2>/dev/null; then
+            echo "read $LOCK_FILE at $BASE"
+          else
+            : > "$RUNNER_TEMP/lock"
+            echo "no $LOCK_FILE at $BASE; the wheel check will report it"
+          fi
+          DIFF_FILE="$RUNNER_TEMP/pr.diff" LOCK_PATH="$RUNNER_TEMP/lock" python3 -c '
+          import json, os, sys
+          json.dump({"diff": open(os.environ["DIFF_FILE"]).read(),
+                     "lock": open(os.environ["LOCK_PATH"]).read()}, sys.stdout)' \
+            | python3 "$RUNNER_TEMP/policy.py" wheel-check
 
       - name: Act on the decision
         id: act
@@ -604,6 +1001,9 @@ jobs:
             outcome="labelled \`$REVIEW_LABEL\`: Lane 2 (/tank dependabot) reads it; a human releases with \`$RELEASE_LABEL\`"
           fi
           echo "outcome=$outcome" >> "$GITHUB_OUTPUT"
+          # The deploy step fires on steps.act.outputs.action (see below); emit what
+          # this route decided, or a policy-armed merge never gets its deploy dispatched.
+          echo "action=$ACTION" >> "$GITHUB_OUTPUT"
 
       # ---- release route ----------------------------------------------------------------
       - name: Verify the release label
@@ -659,7 +1059,7 @@ jobs:
           LANE: ${{ steps.route.outputs.lane }}
           ACTION: ${{ steps.decide.outputs.action || steps.release-act.outputs.action }}
           RULE: ${{ steps.decide.outputs.rule || 'release-label' }}
-          REASON: ${{ steps.decide.outputs.reason || steps.release.outputs.reason }}
+          REASON: ${{ steps.wheel.outputs.reason || steps.decide.outputs.reason || steps.release.outputs.reason }}
           PREFLIGHT_OK: ${{ steps.preflight.outputs.preflight_ok }}
           PREFLIGHT_REASON: ${{ steps.preflight.outputs.preflight_reason }}
           CHECKS: ${{ steps.preflight.outputs.checks }}
@@ -678,8 +1078,8 @@ jobs:
 
       # GitHub runs no `on: push` workflow for a merge made under GITHUB_TOKEN, and the arm
       # above is under GITHUB_TOKEN, so in a repo that deploys on push the merge would sit
-      # undeployed until a human pushed next (system-health, 2026-11-02: five merges, zero
-      # deploy runs). `workflow_dispatch` always creates a run, so dispatch the deploy once
+      # undeployed until a human pushed next. `workflow_dispatch` always creates a run, so
+      # dispatch the deploy once
       # the merge lands. A PR still waiting on checks is picked up by the sweep's catch-up.
       - name: Deploy once the merge lands
         if: >-

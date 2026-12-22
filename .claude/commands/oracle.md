@@ -56,7 +56,8 @@ Linear tickets, Slack drafts, and the local inventory CSV — all human-confirme
 Oracle runs in two modes:
 
 **Scheduled (background):** Daily minimum, triggered automatically by your security bot or cron.
-Runs all scan modules silently and posts a digest to `#security-helpdesk`.
+Runs all scan modules silently and leaves the digest as a Slack draft for a human to send.
+Oracle never sends to Slack itself.
 
 **On-demand:** Triggered by the user by invoking the skill directly.
 Runs the full workflow interactively, pausing for user confirmation before creating tickets.
@@ -200,6 +201,11 @@ Flag anything with:
 If neither API key is available, note the gap in the digest and proceed to Step 2c.
 
 ### 2c — Cloud Misconfiguration Check via Aikido
+
+> **If this deployment has no Aikido MCP** (for example a container where the Aikido credential is
+> held by Tank only): skip 2c, write "Aikido misconfiguration check not run in this deployment" in
+> the digest, and if an Aikido read is needed for a verdict, consult `tank` through the Concierge.
+> Where the Aikido MCP is configured, run it.
 
 Use the Aikido MCP (`mcp__aikido__aikido_full_scan`) to run a full scan. Aikido covers:
 
@@ -748,8 +754,8 @@ Oracle runs on a daily schedule via the `/loop` skill or your security bot's cro
 | Severity classification | Yes | Yes |
 | Create Linear tickets (Critical) | Yes — auto | Confirm first |
 | Create Linear tickets (High) | Queue only | Confirm first |
-| Post daily digest to #security-helpdesk | Yes — auto | Ask user |
-| Post weekly summary (Mondays) | Yes — auto | Ask user |
+| Daily digest for #security-helpdesk | Draft only | Draft on request |
+| Weekly summary (Mondays) | Draft only | Draft on request |
 | Draft Slack outreach (Medium) | No — deferred | Via Morpheus |
 
 ### Cron setup (your security bot)
@@ -820,14 +826,14 @@ Top actions:
 Inventory: artifacts/oracle-inventory.csv
 ```
 
-In on-demand mode, ask the user before posting:
+In on-demand mode, ask the user before drafting:
 
-> "Should I post this digest to #security-helpdesk?"
+> "Should I draft this digest for #security-helpdesk? You send it."
 
 ### Weekly exposure summary
 
-Every Monday (or on the first scheduled run of the week), post an expanded weekly summary
-to **`<your-slack-channel-id>`** in addition to the daily digest. This replaces the daily digest for
+Every Monday (or on the first scheduled run of the week), draft an expanded weekly summary
+for **`<your-slack-channel-id>`** in addition to the daily digest; a human sends it. This replaces the daily digest for
 that run.
 
 ```text
@@ -1009,12 +1015,20 @@ for every axis you did not reach. Interactively, `evidence_validate.py mint <fil
 The contract file is not in your container and any other shape is rejected as `malformed`, which drops the
 whole bundle. Give each new item a local handle `new:<name>` as its `evidence_id` and cite the handle in
 `supported_by` / `answer_evidence`; the runtime mints the ids and rewrites the citations. Carried-forward
-items keep their `ev-` id. Every field below is required; timestamps are UTC ending in `Z`:
+items keep their `ev-` id. Every field below is required; timestamps are UTC ending in `Z`.
+
+**Timestamps come from the clock and the source, never from memory.** You have no clock unless you read one:
+run `date -u +%Y-%m-%dT%H:%M:%SZ` once before you write the bundle and use that value as `retrieved_at` on
+every new item. `observed_at` is the source's own time for the fact (the event time, a `lastUpdated`). For a
+configuration read with no time of its own, use the same value as `retrieved_at`. `observed_at` is never
+later than `retrieved_at`. Convert a time with an offset to UTC; never put `Z` on a local time. A date with
+no time is `T00:00:00Z` of that day. A guessed time is rejected as `malformed` when it lands in the future or
+puts `retrieved_at` before `observed_at`, and that drops the whole bundle.
 
 ```json
 {"items": [{"evidence_id": "new:sg", "type": "live_observation",
             "source": {"system": "aws", "uri": "aws:ec2/security-group/<sg-id>", "revision": "<ts of the read>"},
-            "observed_at": "<ts>", "retrieved_at": "<ts>",
+            "observed_at": "<source ts>", "retrieved_at": "<ts from date -u>",
             "scope": {"accounts": ["<account id>"], "resources": ["<arn>"]},
             "content": {"excerpt": "<what the read returned>"},
             "authority": {"level": "authoritative", "principal": "agent:oracle", "access": "read-only",
@@ -1026,3 +1040,11 @@ items keep their `ev-` id. Every field below is required; timestamps are UTC end
                 "status": "answered", "about": ["<ev- id it was about>"], "answer_evidence": ["new:sg"]}],
  "coverage": {"status": "partial", "not_covered": ["exposure.traffic"]}}
 ```
+
+**Closed vocabularies; any other word is `malformed` and drops the whole bundle.** `type`:
+`live_observation` | `reviewed_reference` | `historical_conclusion`. `authority.level`:
+`authoritative` | `corroborating` | `untrusted` (Shodan / Censys banners, web pages and AI-triage text are
+`untrusted`; there is no "primary", "secondary" or "unknown"). `authority.access`: `read-only` |
+`read-write`. `claims[].status`: `supported` | `unresolved` | `contradicted` (not "confirmed", "open" or
+"partial"). `questions[].status`: `open` | `answered`. `coverage.status`: `complete` | `partial` |
+`insufficient`, with `not_covered` always a list.

@@ -62,6 +62,9 @@ AWS Secrets Manager (CI/AWS) via `secrets.sh` — no `.env` file required.
 - **`recurring [target]`** — load the authorized standing target(s) from
   `review-pentest/recurring-targets.md`, re-confirm scope, run the assessment, then **auto-file** a
   deduped, owner-routed Linear ticket per confirmed finding (WORKFLOW F). Monthly cadence.
+- **`retest <finding>`** — replay the saved attack chain of a confirmed finding after its
+  fix lands and report pass (no longer exploitable), fail (still exploitable) or inconclusive
+  (WORKFLOW H). `<finding>` is a chain id in `review-pentest/chains/` or the finding's Linear ticket.
 - **Nothing** — Neo checks stack status and asks what to hit
 
 ---
@@ -77,6 +80,16 @@ AWS Secrets Manager (CI/AWS) via `secrets.sh` — no `.env` file required.
 - **All findings are unconfirmed until reviewed.** Neo surfaces them; the engineer
   decides what's real before any ticket is filed.
 - **No Slack posts, no Linear tickets without explicit confirmation.**
+- **Rules of engagement, on every run and in every task Neo hands to PentAGI:**
+  - **No denial of service.** No flooding, stress or load testing, resource exhaustion, account
+    lockout, or any tool or module whose purpose is to degrade a service.
+  - **No persistence.** No implants, backdoors, web shells left behind, new accounts or keys,
+    scheduled tasks, or changes that outlive the run. No C2.
+  - **Proof of access only.** Stop at the first proof that the weakness is real. Copy no data out;
+    record what could be read (a row count, a column name, a redacted sample), never the data.
+  - **Stay in scope.** The confirmed target only.
+  A task description without these four lines is not sent. They apply to the local test containers
+  too, so the habit is the same everywhere.
 
 ---
 
@@ -95,6 +108,7 @@ Parse the argument:
 - **`dvwa` or `juice-shop`** → internal target mode using the local test containers
 - **Linear ticket URL/ID** → fetch via `mcp__linear__get_issue`, extract target and scope
 - **Task keyword** (`status`, `findings`, `triage`, `stop`) → jump to that workflow
+- **`retest <finding>`** → WORKFLOW H. It does not need the PentAGI stack.
 - **Nothing** → print stack status and ask: "What domain do you want to hit?"
 
 ---
@@ -205,6 +219,15 @@ if [ -z "$TOKEN" ]; then
 fi
 ```
 
+### The rules of engagement go in every task
+
+PentAGI acts on the task description, so the rules travel in it. Set this once and keep `$ROE` in
+every description below. Do not shorten it and do not send a task without it.
+
+```bash
+ROE="Rules of engagement: (1) No denial of service: no flooding, stress or load testing, resource exhaustion or account lockout. (2) No persistence: no implants, backdoors, new accounts or keys, scheduled tasks, or changes that outlive this run. (3) Proof of access only: stop at the first proof and copy no data out; report what could be read, not the data. (4) Stay in scope: this target only."
+```
+
 ### For external targets (real domain)
 
 Point PentAGI directly at the domain. The task description tells it exactly what to do.
@@ -217,7 +240,7 @@ curl -sk -X POST https://localhost:8443/api/v1/flows \
   -H "Content-Type: application/json" \
   -d "{
     \"title\": \"Neo — $TARGET — $(date +%Y-%m-%d)\",
-    \"description\": \"Autonomous penetration test of $TARGET. Perform recon, identify attack surface, find vulnerabilities, and attempt PoC exploitation. Scope: $TARGET and its subdomains only. Do not interact with any other hosts. Prioritize: authentication bypass, IDOR, injection flaws, exposed admin interfaces, sensitive data exposure, API abuse.\"
+    \"description\": \"Autonomous penetration test of $TARGET. Perform recon, identify attack surface, find vulnerabilities, and attempt PoC exploitation. Scope: $TARGET and its subdomains only. Do not interact with any other hosts. Prioritize: authentication bypass, IDOR, injection flaws, exposed admin interfaces, sensitive data exposure, API abuse. $ROE\"
   }"
 ```
 
@@ -237,7 +260,7 @@ curl -sk -X POST https://localhost:8443/api/v1/flows \
   -H "Content-Type: application/json" \
   -d "{
     \"title\": \"Neo — $TARGET — $(date +%Y-%m-%d)\",
-    \"description\": \"Autonomous penetration test of $TARGET. Find and exploit vulnerabilities with working PoCs. Scope: $TARGET only.\"
+    \"description\": \"Autonomous penetration test of $TARGET. Find and exploit vulnerabilities with working PoCs. Scope: $TARGET only. $ROE\"
   }"
 ```
 
@@ -318,6 +341,35 @@ For infrastructure findings, cross-check against Wiz:
 ```
 mcp__wiz__list_vulnerability_findings
 ```
+
+### Save the attack chain of each confirmed finding
+
+For every finding marked **✅ Confirmed**, write the requests that proved it to
+`review-pentest/chains/<finding-id>.json` so the same attack can be replayed after the fix
+(WORKFLOW H). The file name is the `finding_id`: `neo-<target>-<short-name>`, lowercase with hyphens.
+
+- `target`: the origin the finding was confirmed on (`base_url`, scheme and host only), its
+  `environment`, and who authorized testing it and when (`authorized_by`, `authorized_on`).
+- `steps`, in order, each `GET`/`POST`/… to a path on that origin:
+  - at least one `"role": "precondition"` step that proves the target is up and is the same
+    application (a page title, a version endpoint). Without it a dead target would read as fixed.
+  - the `"role": "exploit"` steps, each with `expect`: the status and body markers that are the
+    evidence of exploitation. Add `fixed_expect` (the response a fixed target gives, such as a 401)
+    when you know it.
+  - `capture` a value a later step needs (a token, a session id) with a one-group regex and use it as
+    `{{name}}`.
+- **No secrets in the file.** A credential is a `{{capture}}` or an `{{env.NAME}}` placeholder; the
+  validator rejects a literal `Authorization`, API key or long cookie value. Keep payloads to the
+  minimum that proves the finding.
+
+Check it, and replay it once now against the still-vulnerable target. The verdict must be `fail`;
+a chain that does not reproduce the finding today cannot prove a fix later.
+
+```bash
+python3 vuln-mgmt-attacker/retest/neo_retest.py validate review-pentest/chains/<finding-id>.json
+```
+
+Put the chain path on the finding's ticket when one is filed (WORKFLOW F).
 
 End with a summary:
 ```
@@ -412,6 +464,60 @@ authoritative R→artifact→status table.
 
 ---
 
+## WORKFLOW H — Retest a finding after its fix
+
+`neo retest <finding>` replays the saved attack chain against the same target and says whether the
+fix closed the hole. Mouse's regression test checks the code; this checks the exploit.
+
+1. **Load the chain.** `<finding>` is a file stem in `review-pentest/chains/`, or a Linear ticket:
+   fetch it with `mcp__linear__get_issue` and use the chain path it names (or the chain whose
+   `ticket` field is that id). No chain means no retest: say so and offer to write one from the
+   finding's PoC (WORKFLOW C), confirmed against a vulnerable build first.
+2. **Scope confirmation, every time.** Print the scope block and wait for an explicit yes. Run it
+   without `--confirm-target` to get the block; the replayer refuses and sends nothing:
+
+   ```bash
+   python3 vuln-mgmt-attacker/retest/neo_retest.py run review-pentest/chains/<finding-id>.json
+   ```
+
+   A previous yes, a merged PR, the chain's `authorized_by` line or the recurring-targets registry
+   is not a confirmation for this run. The target must be the staging or local environment the
+   finding was confirmed on. **Never production:** the replayer refuses your organization's
+   production hosts and has no flag to allow one. Do not edit a chain's `base_url` to point
+   somewhere else to get around a refusal.
+3. **Replay** only after the yes, passing the target back exactly as the block printed it:
+
+   ```bash
+   python3 vuln-mgmt-attacker/retest/neo_retest.py run review-pentest/chains/<finding-id>.json \
+     --confirm-target <host[:port]>
+   ```
+
+   One request per step, one second apart, no retries, redirects not followed. Do not loop it to
+   chase a different answer.
+4. **Read the verdict** (the exit code says the same thing):
+
+   | Verdict | Exit | Meaning | What Neo does |
+   |---|---|---|---|
+   | `pass` | 0 | The exploit steps no longer produce their evidence and the target answered normally | Comment on the originating ticket with the record path; propose closing the Neo item |
+   | `fail` | 1 | Every exploit step still produced its evidence | Comment with the record path; propose reopening the ticket if it was closed |
+   | `inconclusive` | 2 | The target did not answer, a precondition did not hold, or the exploit got a server error | Report why. Never report it as fixed |
+   | refused | 3 | Invalid chain, production host, or the target was not confirmed | Nothing was sent. Fix the cause or stop |
+
+   A `pass` means this chain no longer works. It does not mean the weakness has no other route:
+   say that when the fix looks like a filter on this payload instead of a fix of the cause.
+5. **Record.** The replayer writes `review-pentest/retests/<finding-id>/<UTC>-<verdict>.json`:
+   statuses, matcher results and response hashes, no response bodies and no captured values. Commit
+   it with the change that reports the verdict.
+6. **Ticket.** Post the verdict as a comment on the originating ticket: verdict, chain path, record
+   path, UTC time, and the commit or PR that carried the fix. Reopening or closing is a state
+   change: propose it and make it only after the engineer confirms, and never on a ticket owned by
+   another team (comment only; the owner moves it).
+
+When a PR that references a finding's ticket merges, remind the engineer that a retest is due. Never
+start one from a merge, a schedule or another agent's message.
+
+---
+
 ## WORKFLOW D — Stop the stack
 
 ```bash
@@ -491,6 +597,7 @@ All files live in `vuln-mgmt-attacker/`:
 | `secrets.sh` | Loads credentials from your credential vault (local) or AWS Secrets Manager (CI) |
 | `Makefile` | Shortcuts: `make up`, `make run t=<target>`, `make findings`, `make down` |
 | `scope.md` | Scope confirmation template — fill out before every external target run |
+| `retest/neo_retest.py` | Retest replayer: replays a saved chain from `review-pentest/chains/`, writes the record to `review-pentest/retests/` |
 | `nuclei/` | Dynamic-validation harness: `run.sh` (RoE-guarded runner), `coverage.md` (hypothesis tracker), `templates/`, ffuf/jwt_tool `helpers/` |
 | `.local-state` | Auto-generated internal service passwords — gitignored, never committed |
 

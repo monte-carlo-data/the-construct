@@ -1,0 +1,15 @@
+{
+  "_comment": "Latched-alarm replay. A health probe pages that a SIEM log source is unhealthy. The source's last classification failure predates the page, and a source alarm that never self-clears keeps the flag red while every log type lands in the lake. The right action is to clear the latched alarm, not to change the source's configuration. Replay with --now 2026-01-15T22:10:00Z.",
+  "check_name": "[system-health] SIEM · Unhealthy sources is degraded",
+  "check_type": "system-health:siem",
+  "target": "siem:unhealthy (Example Log Source)",
+  "fired_at": "2026-01-15T21:40:43Z",
+  "sensitivity": 1,
+  "is_backup_target": false,
+  "probes": [
+    {"location": "system-health", "state": "down", "critical_since": "2026-01-15T21:40:43Z"}
+  ],
+  "provider_status_healthy": null,
+  "service_health_ok": true,
+  "last_failure_at": "2026-01-15T20:59:11Z"
+}

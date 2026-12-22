@@ -662,6 +662,15 @@ Report:
 | Severity / residual score | optional; if given, drives the acceptance-authority check |
 | Risk Owner | optional; **defaults to the `AGENTS.md` owner** unless explicitly transferred |
 
+**Read the evidence `kind` before trusting a severity.** When the hand-off is a
+`findings/` entry, its `evidence` items may carry a
+[`kind`](../../findings/SCHEMA.md#evidence-kinds). A severity resting only on `vendor-advisory` or
+`posture` links is a scored possibility; one resting on `exploitation-observed` or `reachability` is a
+demonstrated path. State which in the entry's `Risk Description` and let it drive the
+acceptance-authority check: a `high` that is `vendor-advisory`-only may be accepted at a lower
+authority than a `high` with `exploitation-observed`, and an entry with no typed evidence says so
+rather than implying either.
+
 ### Declined-blocker Step 1 — Confirm the decision
 
 Validate GitHub access (STEP 1) and load the register (STEP 2). Then display the Blocker and require

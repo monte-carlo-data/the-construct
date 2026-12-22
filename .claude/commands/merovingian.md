@@ -269,6 +269,11 @@ WizFindings:
 
 Skip this step if `wiz`, `s3`, `github`, or `notion` was the only argument.
 
+> **A deployment may not give Merovingian an Aikido MCP** (for example a container where the Aikido
+> credential stays with Tank). There, skip this step, record `Aikido MCP: ✗ not available in this
+> deployment` in the report, and if an Aikido read is needed for a verdict, consult `tank` through
+> the Concierge. Where the Aikido MCP is configured, run it.
+
 ⏳ Print: "Running Aikido scan — secrets in code, hardcoded credentials, data leaks..."
 
 ```text

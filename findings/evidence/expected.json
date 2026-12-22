@@ -379,6 +379,28 @@
       },
       "policy": "policies/oracle.json"
     },
+    "replay/trinity-privilege-consult.json": {
+      "receiver": "trinity",
+      "expect": {
+        "outcome": "accepted",
+        "reasons": [],
+        "grounding": "partial",
+        "item_states": {
+          "ev-29e53f0b4f09120d": "fresh"
+        },
+        "claims": {
+          "c1": "unresolved"
+        },
+        "questions": {
+          "q4": "open"
+        },
+        "not_covered": [
+          "identity.privilege"
+        ],
+        "contradicted_claims": []
+      },
+      "policy": "policies/trinity.json"
+    },
     "replay/unavailable-sensor.json": {
       "receiver": "analyst",
       "expect": {

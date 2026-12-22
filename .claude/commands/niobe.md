@@ -62,11 +62,15 @@ not by prose.
 - `store-watch` — **newly public/unencrypted data-store alert**: the one zero-noise recurring
   check — alert only on stores that *just became* publicly exposed or unencrypted-at-rest, routed to the
   owner. See [Store-watch mode](#store-watch-mode--newly-publicunencrypted-data-store-alert).
+- `pqc` — **post-quantum inventory recheck**: compare your cryptography inventory with Wiz and
+  a fresh handshake, and propose the rows that need changing. Niobe never edits the inventory.
+  See [PQC mode](#pqc-mode--post-quantum-inventory-recheck).
 - `all` or nothing — all four domains
 - A Linear ticket ID (e.g., `SEC-1234`) — load scope/focus from the ticket
 
-> **Recommended default:** Niobe's highest-signal recurring job is `store-watch` — run it weekly. The
-> broad four-domain architecture audit stays available on-demand.
+> **Recommended default:** Niobe's highest-signal recurring job is `store-watch` — run it weekly. Run
+> `pqc` monthly, and after any change to a TLS policy, a certificate authority or a public hostname.
+> The broad four-domain architecture audit stays available on-demand.
 
 ---
 
@@ -134,6 +138,42 @@ Credentials:
 Wiz MCP is the primary source for all four domains. If Wiz is unavailable, stop
 and report: "Niobe requires Wiz MCP. Please verify the Wiz MCP server is configured
 and authenticated."
+
+---
+
+## STEP 1b — Read the PR code (pull-request verification)
+
+When the ticket asks you to verify a change in a pull request (its body names `<repo>#<n>` or a
+PR URL), read the code before you grade it. Use a read-only GitHub client: `gh api graphql`, or
+a read-only GitHub MCP server if one is configured. No Wiz is needed for this step, and it
+doesn't need the Step 0 confirmation in a headless consult.
+
+1. Get the PR: state, draft flag, merged time, head and base commits, and changed files.
+
+   ```graphql
+   query { repository(owner: "<your-github-org>", name: "<repo>") { pullRequest(number: <n>) {
+     state isDraft mergedAt headRefOid baseRefOid author { login }
+     files(first: 100) { nodes { path additions deletions changeType } } } } }
+   ```
+
+2. Read each security-relevant file at the head commit, and at the base commit when you need
+   the before:
+
+   ```graphql
+   query { repository(owner: "<your-github-org>", name: "<repo>") {
+     object(expression: "<headRefOid>:<path>") { ... on Blob { text } } } }
+   ```
+
+   For a merged PR, read the default branch too (`expression: "master:<path>"` or `main:`),
+   since that is what runs.
+
+3. Grade each ask in the ticket against the code and cite `path:line`. Look for tests that
+   prove the negative cases. List any ask the code doesn't meet as a gap, with a severity and
+   the PR author as owner.
+
+Rules: never quote a secret or token from the code; name the file and line only. If the
+GitHub read is unavailable or returns an auth error, say "PR code not read: <reason>". Then
+grade on design and name the unread check in the verdict. Never ask for a GitHub credential.
 
 ---
 
@@ -805,3 +845,122 @@ Report:
    Baseline rolled forward (commit artifacts/niobe/store-baseline.json).
    Routed: <N> owner tickets · Slack: <drafted to #security-helpdesk | none — no new exposure>
 ```
+
+---
+
+## PQC mode — post-quantum inventory recheck
+
+> Triggered by `/niobe pqc`. Your organization keeps an inventory of the cryptography it runs,
+> a roadmap, and a CBOM, in one file under version control. Its public hostnames can be probed
+> on a schedule. Everything else in it changes only when someone edits the file, so it drifts.
+> This mode finds the drift. Read-only: Niobe proposes the changes and a person opens the pull
+> request.
+
+### PQC Step A — Read the inventory
+
+Read the inventory file (for example `encryption.yaml`) on the default branch of the repository
+that holds it, with the GitHub read you have. Note its `as_of` date. If you cannot read it, stop
+and say "inventory not read: <reason>". Do not work from memory of an earlier run.
+
+The parts you check:
+
+| Section | What it claims |
+|---|---|
+| `layers[].rows[]` | One system per row: `mechanism`, `exposure`, `evidence`, `source` |
+| `probes[]` | Public hostnames and whether each is expected to negotiate hybrid key exchange |
+| `cbom.uses` | The algorithms, protocols, certificates and key types each row relies on |
+| `providers[]` | What your cloud providers and vendors offer, each with a source |
+| `roadmap.steps[]` | The plan, with an owner and a status per step |
+
+### PQC Step B — Re-derive the numbers from Wiz
+
+Run Step 0 (scope confirm: "post-quantum inventory recheck, read-only") and Step 1 (credentials),
+then query Wiz for each row whose `evidence` is `wiz`, `live-read` or `probed`. These rules carry
+the facts; count failing resources by rule and by cloud account:
+
+| Fact | Wiz configuration rule |
+|---|---|
+| Load balancers not on a post-quantum TLS policy (the policy name is in the finding text) | ELB-065 (application), ELB-063 (network) |
+| Network load balancers that allow TLS below 1.2 | ELB-011 |
+| API Gateway APIs not on a post-quantum policy | APIGateway-027 |
+| CloudFront minimum protocol; legacy or plain-HTTP origins | CloudFront-020, CloudFront-003, CloudFront-002, CloudFront-001 |
+| Certificates by key algorithm; expired; expiring within 30 days | Certificate-012, Certificate-002, Certificate-005 |
+| KMS keys without rotation | KMS-001 |
+| Databases without encryption at rest | RDS-004, Redshift-001 |
+| S3 buckets with no deny-HTTP rule | S3-013 |
+| Azure storage, Key Vault | StorageAccount-007, StorageAccount-018, StorageAccount-055, KeyVault-019 |
+
+Also group encryption keys by management type and algorithm, and list the connected cloud
+accounts, so you can say when Wiz covers more or fewer accounts than the row's `source` names.
+
+**What Wiz cannot tell you.** Say so; do not infer it:
+
+- The TLS policy per listener port. Wiz reports per load balancer.
+- The security policy of an API Gateway custom domain.
+- Anything in a cloud provider that is not connected to Wiz.
+
+### PQC Step C — Handshake the public hostnames
+
+For each hostname under `probes`, and any customer-facing hostname you find in public DNS for
+your organization's domains that is not in the list, do one TLS handshake and record the
+protocol, the cipher, the key-exchange group and the key type of each certificate in the served
+chain.
+
+- Only hostnames under your organization's own domains and its identity provider hostname. One
+  handshake each.
+- A group whose name contains `MLKEM` is hybrid. Anything else is classical.
+- **Check your own tool first.** OpenSSL older than 3.5 cannot offer a hybrid group, so every
+  host would look classical. If yours is older, skip this step and say so; a scheduled probe,
+  if you run one, already covers the listed hostnames.
+- For hosts on API Gateway or an older load balancer policy, one more handshake offering only
+  RSA key exchange tells you whether the host still accepts a connection with no forward secrecy.
+- Flag any chain with an ECDSA P-256 CA certificate (every certificate after the first).
+
+### PQC Step D — Check the classes
+
+For each row, check the `exposure` class against what the row describes:
+
+| Class | Use it when |
+|---|---|
+| `harvest-now` | Classical key exchange protects confidentiality: recorded traffic can be decrypted later |
+| `forgery-later` | Classical signatures: certificates, tokens, SSH and signing keys |
+| `pqc-hybrid` | Hybrid key exchange is live |
+| `symmetric-ok` | 256-bit symmetric encryption or a strong hash |
+| `symmetric-review` | 128-bit symmetric encryption or a legacy hash |
+| `provider-managed` | The provider picks the cryptography and you have not read it |
+| `not-encrypted` | No encryption, or plain HTTP |
+
+A row that mixes two paths (hybrid at the edge, classical behind it) says so in its `note`.
+
+### PQC Step E — Report proposed changes
+
+Niobe does not edit the repository that holds the inventory. Produce a list a person can turn
+into one pull request, most important first:
+
+```text
+🏗️ Niobe pqc <date> — inventory as of <as_of>
+   Rows checked: <N> · confirmed: <N> · changed: <N> · could not check: <N>
+   Probe hostnames: <N> match · <N> differ · <N> missing from the list
+
+Proposed changes
+  <row id>.<field>: "<old>" -> "<new>"      evidence: <Wiz rule and count | handshake>
+  probes: add <hostname>, expect <hybrid|classical>, row <row id>
+  cbom.uses.<row id>: add <asset>, remove <asset>
+  new row: <layer> / <system> / <mechanism> / <exposure> / <evidence>
+
+Could not check
+  <row id>: <why>
+```
+
+Rules for the report:
+
+- **Every proposed number has a source**: the Wiz rule and count, or the handshake.
+- **Do not upgrade evidence.** A row you could not re-read keeps its `evidence` class. Only a
+  row you read today may move to `wiz` or `probed`.
+- **Do not propose dates or customer wording.** The roadmap is an internal plan. A customer-facing
+  roadmap, date or statement is a decision for your security leadership.
+- **A security weakness you find on the way is a finding, not an inventory row.** A database
+  with no encryption, a listener below TLS 1.2 or a host with no forward secrecy goes through
+  the [Routing](#routing) table as usual. Mention it in the report in one line.
+
+Attach the report to the ticket you were given (Step 7a). If you were given none, print it.
